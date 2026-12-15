@@ -1,0 +1,25 @@
+# Binaries
+/bin/
+/pixel-kvm
+*.exe
+*.out
+
+# Go build / test
+coverage.out
+
+# Node / Playwright E2E
+e2e/node_modules/
+e2e/playwright-report/
+e2e/test-results/
+
+# Android Gradle
+android-camera-bridge/.gradle/
+android-camera-bridge/build/
+android-camera-bridge/app/build/
+android-camera-bridge/local.properties
+
+# Local dev certs / secrets
+*.pem
+*.key
+*.crt
+.env
