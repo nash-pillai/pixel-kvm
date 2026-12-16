@@ -58,6 +58,10 @@ when it's unplugged or asleep.
 Open `http://pixel-kvm/` (or `https://pixel-kvm.<tailnet>.ts.net/`) from any
 device on your tailnet.
 
+- The header shows the target's USB state, the camera, the input channel, and
+  the phone's battery (charge, temperature, ⚡ charging / ↓ draining), CPU
+  usage and temperature, memory and storage. Hover a pill for details; it
+  turns red when something needs attention.
 - Click the video to capture the mouse and keyboard (pointer lock). Press
   **Esc** to release them; the Esc button sends Esc to the target.
 - Toolbar buttons send Ctrl+Alt+Del, Esc, Tab, Win and F1–F12.

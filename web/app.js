@@ -21,10 +21,45 @@ async function refreshStatus() {
     pill($("st-usb"), usb === "configured" || usb === "mock", "USB: " + usb);
     pill($("st-cam"), s.camera, s.camera ? "Camera: on" : "Camera: off");
     $("st-user").textContent = s.user ? `${s.user} @ ${s.hostname}` : "";
+    showSystem(s.system || {});
   } catch {
     pill($("st-usb"), false, "USB: ?");
   }
 }
+// Phone health. Pills turn red only when something needs attention.
+const gb = (b) => (b / 1e9).toFixed(b < 10e9 ? 1 : 0);
+function sysPill(id, ok, text, title) {
+  const el = $(id);
+  el.hidden = !text;
+  if (!text) return;
+  pill(el, ok ? null : false, text);
+  el.title = title;
+}
+function showSystem({ battery: b, cpu: c, memory: m, storage: d }) {
+  if (b) {
+    const charging = b.currentMA > 0;
+    const arrow = charging ? " ⚡" : b.currentMA < 0 ? " ↓" : "";
+    sysPill("st-bat", !(b.percent <= 20 && !charging) && b.tempC < 45,
+      `Battery ${b.percent}%${arrow} · ${b.tempC.toFixed(0)}°C`,
+      `${b.status}, ${b.currentMA} mA` +
+        (b.limit ? `\nCharge limit ${b.limit}%` : "") +
+        (b.healthPct ? `\nBattery health ${b.healthPct}% of design capacity` : ""));
+  } else sysPill("st-bat");
+  if (c) {
+    sysPill("st-cpu", !(c.tempC >= 80),
+      `CPU ${c.usagePct.toFixed(0)}%` + (c.tempC ? ` · ${c.tempC.toFixed(0)}°C` : ""),
+      `Load ${c.load1} on ${c.cores} cores` + (c.tempC ? `\nHottest CPU cluster ${c.tempC.toFixed(1)}°C` : ""));
+  } else sysPill("st-cpu");
+  if (m) {
+    sysPill("st-mem", m.usedBytes / m.totalBytes < 0.9,
+      `RAM ${gb(m.usedBytes)}/${gb(m.totalBytes)} GB`, "Memory in use (excluding reclaimable cache)");
+  } else sysPill("st-mem");
+  if (d) {
+    sysPill("st-disk", d.usedBytes / d.totalBytes < 0.9,
+      `Storage ${gb(d.usedBytes)}/${gb(d.totalBytes)} GB`, "Phone storage (/data) in use");
+  } else sysPill("st-disk");
+}
+
 setInterval(refreshStatus, 5000);
 refreshStatus();
 

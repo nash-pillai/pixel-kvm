@@ -29,6 +29,7 @@ import (
 	"github.com/honey-raccoon/pixel-kvm/internal/bridge"
 	"github.com/honey-raccoon/pixel-kvm/internal/hid"
 	"github.com/honey-raccoon/pixel-kvm/internal/server"
+	"github.com/honey-raccoon/pixel-kvm/internal/sysinfo"
 )
 
 func main() {
@@ -126,6 +127,7 @@ func main() {
 		go serveADB(ctx, ts, *adbPort, authz)
 	}
 	br := bridge.New(*bridgeURL, bridge.AndroidStarter(*bridgeAPK, *stateDir))
+	health := sysinfo.New()
 	h := server.Handler(server.Options{
 		HID:         w,
 		Bridge:      br,
@@ -138,7 +140,7 @@ func main() {
 			return strings.EqualFold(host, *hostname) || strings.EqualFold(host, fqdn)
 		},
 		Status: func() map[string]any {
-			return map[string]any{"hostname": fqdn, "usbHost": g.HostState(), "hid": g.Linked()}
+			return map[string]any{"hostname": fqdn, "usbHost": g.HostState(), "hid": g.Linked(), "system": health.Read()}
 		},
 	})
 
@@ -215,11 +217,12 @@ func runDev(ctx context.Context, addr string, idle time.Duration) {
 	}
 	br := bridge.New("http://"+mockLn.Addr().String(), nil)
 	go http.Serve(mockLn, bridge.NewMock(br.Key))
+	health := &sysinfo.Sampler{DataPath: "/"}
 	h := server.Handler(server.Options{
 		HID: mock, MockHID: mock, Bridge: br, IdleRelease: idle,
 		AllowHost: func(host string) bool { return host == "localhost" || net.ParseIP(host) != nil },
 		Status: func() map[string]any {
-			return map[string]any{"hostname": "dev", "usbHost": "mock", "hid": true}
+			return map[string]any{"hostname": "dev", "usbHost": "mock", "hid": true, "system": health.Read()}
 		},
 	})
 	srv := &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 10 * time.Second}

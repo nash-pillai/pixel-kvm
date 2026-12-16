@@ -2,6 +2,8 @@
 .PHONY: build dev test android apk module install deploy login-url logs clean
 
 MODULE := bin/pixel-kvm-magisk.zip
+# Override to use a different adb binary or environment, e.g. make deploy ADB=/path/to/adb
+ADB ?= adb
 MODDIR := /data/adb/modules/pixel_kvm
 
 build:
@@ -30,21 +32,21 @@ module: android apk
 
 # First install: flashes the module and reboots the phone.
 install: module
-	adb push $(MODULE) /data/local/tmp/pixel-kvm-magisk.zip
-	adb shell su -c "'magisk --install-module /data/local/tmp/pixel-kvm-magisk.zip && rm /data/local/tmp/pixel-kvm-magisk.zip'"
-	adb reboot
+	$(ADB) push $(MODULE) /data/local/tmp/pixel-kvm-magisk.zip
+	$(ADB) shell su -c "'magisk --install-module /data/local/tmp/pixel-kvm-magisk.zip && rm /data/local/tmp/pixel-kvm-magisk.zip'"
+	$(ADB) reboot
 
 # Update an installed module in place (no reboot): swap files, restart the daemon.
 deploy: module
-	adb push bin/module/pixel-kvm bin/module/bridge.apk bin/module/service.sh /data/local/tmp/
-	-adb shell su -c "'mv /data/local/tmp/pixel-kvm /data/local/tmp/bridge.apk /data/local/tmp/service.sh $(MODDIR)/ && chmod 755 $(MODDIR)/pixel-kvm $(MODDIR)/service.sh && sync && pkill -x pixel-kvm; true'"
+	$(ADB) push bin/module/pixel-kvm bin/module/bridge.apk bin/module/service.sh /data/local/tmp/
+	-$(ADB) shell su -c "'mv /data/local/tmp/pixel-kvm /data/local/tmp/bridge.apk /data/local/tmp/service.sh $(MODDIR)/ && chmod 755 $(MODDIR)/pixel-kvm $(MODDIR)/service.sh && sync && pkill -x pixel-kvm; true'"
 	@echo "daemon restarts within 5s and updates the camera app if it changed (service.sh changes apply on reboot)"
 
 login-url:
-	@adb shell su -c "'cat /data/adb/pixel-kvm/login-url 2>/dev/null || echo already logged in'"
+	@$(ADB) shell su -c "'cat /data/adb/pixel-kvm/login-url 2>/dev/null || echo already logged in'"
 
 logs:
-	adb shell su -c "'tail -n 50 -f /data/adb/pixel-kvm/pixel-kvm.log'"
+	$(ADB) shell su -c "'tail -n 50 -f /data/adb/pixel-kvm/pixel-kvm.log'"
 
 clean:
 	rm -rf bin android-camera-bridge/bridge.apk
