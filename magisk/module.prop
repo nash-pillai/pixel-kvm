@@ -1,0 +1,6 @@
+id=pixel_kvm
+name=Pixel KVM
+version=v2.0
+versionCode=200
+author=pixel-kvm
+description=USB keyboard/mouse + camera KVM over Tailscale. Use the action button for status/login.

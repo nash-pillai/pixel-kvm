@@ -1,3 +1,4 @@
+// Package server serves the web UI, the MJPEG camera proxy, and the HID WebSocket.
 package server
 
 import (
@@ -5,323 +6,211 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
-	"os"
-	"os/exec"
-	"strings"
+	"net/url"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
 
-	"github.com/honey-raccoon/pixel-kvm/internal/auth"
-	"github.com/honey-raccoon/pixel-kvm/internal/camera"
+	"github.com/honey-raccoon/pixel-kvm/internal/bridge"
 	"github.com/honey-raccoon/pixel-kvm/internal/hid"
-	"github.com/honey-raccoon/pixel-kvm/internal/webrtc"
 	"github.com/honey-raccoon/pixel-kvm/web"
 )
 
-// Options configures the HTTP/WebSocket Pixel KVM server.
+// Options configures the server.
 type Options struct {
-	Auth          *auth.Authenticator
-	HIDWriter     hid.Writer
-	MockHID       *hid.MockWriter // non-nil only when --mock-hid is active
-	CameraCtrl    *camera.Controller
-	VideoSource   camera.VideoSource
-	WebRTC        *webrtc.Manager
-	IdleRelease   time.Duration
-	TailscaleIP   string
-	TailscaleBind bool
-	HIDMode       string // "device" | "mock"
-	CameraBackend string // "mock" | "ffmpeg" | "bridge"
+	HID         hid.Writer
+	MockHID     *hid.MockWriter // non-nil in dev mode; enables /api/debug/hid-log
+	Bridge      *bridge.Bridge
+	IdleRelease time.Duration
+
+	// Authorize returns the caller's identity, or an error to reject with 403.
+	// nil allows everyone (dev mode on loopback).
+	Authorize func(r *http.Request) (string, error)
+	// AllowHost validates the Host header (DNS-rebinding protection). nil allows any.
+	AllowHost func(host string) bool
+	// Status adds deployment-specific fields to /api/status.
+	Status func() map[string]any
 }
 
-// Server serves the embedded Web UI, authenticated REST APIs, WebRTC signaling, and HID WebSocket.
-type Server struct {
-	opts     Options
-	mux      *http.ServeMux
-	upgrader websocket.Upgrader
+// Handler builds the root handler.
+func Handler(o Options) http.Handler {
+	if o.IdleRelease <= 0 {
+		o.IdleRelease = 30 * time.Second
+	}
+	mux := http.NewServeMux()
+	mux.Handle("GET /", http.FileServer(http.FS(web.StaticFS)))
+	mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
+		st := map[string]any{"user": userFrom(r.Context())}
+		if o.Status != nil {
+			for k, v := range o.Status() {
+				st[k] = v
+			}
+		}
+		st["camera"] = o.Bridge.Ping(r.Context())
+		writeJSON(w, st)
+	})
+	mux.HandleFunc("GET /stream.mjpg", func(w http.ResponseWriter, r *http.Request) { o.Bridge.Proxy(w, r, "/stream") })
+	mux.HandleFunc("GET /snapshot.jpg", func(w http.ResponseWriter, r *http.Request) { o.Bridge.Proxy(w, r, "/snapshot.jpg") })
+	mux.HandleFunc("GET /api/camera", func(w http.ResponseWriter, r *http.Request) { o.Bridge.Proxy(w, r, "/controls") })
+	mux.HandleFunc("POST /api/camera", func(w http.ResponseWriter, r *http.Request) { o.Bridge.Proxy(w, r, "/controls") })
+	mux.HandleFunc("GET /ws/hid", func(w http.ResponseWriter, r *http.Request) { serveHID(w, r, o) })
+	if o.MockHID != nil {
+		mux.HandleFunc("GET /api/debug/hid-log", func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, map[string]any{"entries": o.MockHID.Entries()})
+		})
+		mux.HandleFunc("POST /api/debug/hid-log/reset", func(w http.ResponseWriter, r *http.Request) {
+			o.MockHID.Reset()
+			writeJSON(w, map[string]any{"status": "reset"})
+		})
+	}
+	return guard(o, mux)
 }
 
-// New constructs a configured Server ready to attach to http.Server.
-func New(opts Options) *Server {
-	if opts.IdleRelease <= 0 {
-		opts.IdleRelease = 30 * time.Second
-	}
-	s := &Server{
-		opts: opts,
-		mux:  http.NewServeMux(),
-		upgrader: websocket.Upgrader{
-			ReadBufferSize:  4096,
-			WriteBufferSize: 4096,
-			CheckOrigin: func(r *http.Request) bool {
-				return true
-			},
-		},
-	}
-	s.registerRoutes()
+type userKey struct{}
+
+func userFrom(ctx context.Context) string {
+	s, _ := ctx.Value(userKey{}).(string)
 	return s
 }
 
-// Handler returns the root http.Handler.
-func (s *Server) Handler() http.Handler {
-	return s.mux
-}
-
-func (s *Server) registerRoutes() {
-	// Public health check (reports whether auth is required, no sensitive data).
-	s.mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"status":       "ok",
-			"authRequired": s.opts.Auth != nil && s.opts.Auth.Enabled(),
-		})
-	})
-
-	// Authenticated API & WebSocket routes
-	protect := func(h http.HandlerFunc) http.Handler {
-		if s.opts.Auth == nil {
-			return h
+// guard enforces Host, identity and same-origin checks before any handler runs.
+func guard(o Options, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
 		}
-		return s.opts.Auth.Middleware(h)
-	}
-
-	s.mux.Handle("GET /api/status", protect(s.handleStatus))
-	s.mux.Handle("GET /api/camera/controls", protect(s.handleGetCameraControls))
-	s.mux.Handle("POST /api/camera/controls", protect(s.handleUpdateCameraControls))
-	s.mux.Handle("GET /api/camera/snapshot", protect(s.handleCameraSnapshot))
-	s.mux.Handle("POST /api/webrtc/offer", protect(s.handleWebRTCOffer))
-	s.mux.Handle("GET /api/power/status", protect(s.handlePowerStatus))
-	s.mux.Handle("POST /api/power/screen-off", protect(s.handleScreenOff))
-	s.mux.Handle("GET /ws/hid", protect(s.handleHIDWebSocket))
-
-	if s.opts.MockHID != nil {
-		s.mux.Handle("GET /api/debug/hid-log", protect(s.handleDebugHIDLog))
-		s.mux.Handle("POST /api/debug/hid-log/reset", protect(s.handleDebugHIDLogReset))
-	}
-
-	// Embedded Web UI assets (unauthenticated static shell; API/WS calls require Bearer token)
-	fileServer := http.FileServer(http.FS(web.StaticFS))
-	s.mux.Handle("/", fileServer)
-}
-
-func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	peers := 0
-	if s.opts.WebRTC != nil {
-		peers = s.opts.WebRTC.ActivePeers()
-	}
-	var ctrl camera.Controls
-	if s.opts.CameraCtrl != nil {
-		ctrl = s.opts.CameraCtrl.Get()
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":         "ok",
-		"hidMode":        s.opts.HIDMode,
-		"cameraBackend":  s.opts.CameraBackend,
-		"tailscaleBound": s.opts.TailscaleBind,
-		"tailscaleIP":    s.opts.TailscaleIP,
-		"activePeers":    peers,
-		"controls":       ctrl,
-	})
-}
-
-func (s *Server) handleGetCameraControls(w http.ResponseWriter, r *http.Request) {
-	if s.opts.CameraCtrl == nil {
-		http.Error(w, "camera controller not configured", http.StatusServiceUnavailable)
-		return
-	}
-	writeJSON(w, http.StatusOK, s.opts.CameraCtrl.Capabilities())
-}
-
-func (s *Server) handleUpdateCameraControls(w http.ResponseWriter, r *http.Request) {
-	if s.opts.CameraCtrl == nil {
-		http.Error(w, "camera controller not configured", http.StatusServiceUnavailable)
-		return
-	}
-	var upd camera.ControlUpdate
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&upd); err != nil {
-		http.Error(w, fmt.Sprintf("invalid JSON: %v", err), http.StatusBadRequest)
-		return
-	}
-	updated, err := s.opts.CameraCtrl.Update(r.Context(), upd)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	writeJSON(w, http.StatusOK, updated)
-}
-
-func (s *Server) handleCameraSnapshot(w http.ResponseWriter, r *http.Request) {
-	if s.opts.VideoSource == nil {
-		http.Error(w, "video source not configured", http.StatusServiceUnavailable)
-		return
-	}
-	jpg, err := s.opts.VideoSource.SnapshotJPEG()
-	if err != nil {
-		http.Error(w, fmt.Sprintf("snapshot failed: %v", err), http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "image/jpeg")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(jpg)
-}
-
-func (s *Server) handleWebRTCOffer(w http.ResponseWriter, r *http.Request) {
-	if s.opts.WebRTC == nil {
-		http.Error(w, "webrtc manager not configured", http.StatusServiceUnavailable)
-		return
-	}
-	var req webrtc.OfferRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&req); err != nil {
-		http.Error(w, fmt.Sprintf("invalid offer payload: %v", err), http.StatusBadRequest)
-		return
-	}
-	ans, err := s.opts.WebRTC.HandleOffer(r.Context(), req)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("webrtc negotiation failed: %v", err), http.StatusBadRequest)
-		return
-	}
-	writeJSON(w, http.StatusOK, ans)
-}
-
-func (s *Server) handlePowerStatus(w http.ResponseWriter, r *http.Request) {
-	readSys := func(p, fallback string) string {
-		b, err := os.ReadFile(p)
-		if err != nil {
-			return fallback
+		if o.AllowHost != nil && !o.AllowHost(host) {
+			http.Error(w, "unexpected Host header", http.StatusMisdirectedRequest)
+			return
 		}
-		return strings.TrimSpace(string(b))
-	}
-	batDir := "/sys/class/power_supply/battery"
-	status := readSys(batDir+"/status", "Host/Mock")
-	capStr := readSys(batDir+"/capacity", "N/A")
-	if capStr != "N/A" {
-		capStr += "%"
-	}
-	tempRaw := readSys(batDir+"/temp", "N/A")
-	tempStr := tempRaw
-	if tempRaw != "N/A" && len(tempRaw) >= 2 {
-		tempStr = tempRaw[:len(tempRaw)-1] + "." + tempRaw[len(tempRaw)-1:] + " C"
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":      status,
-		"capacity":    capStr,
-		"temperature": tempStr,
-		"screenState": "Managed (keep off for 2.5W USB-A budget)",
+		user := "dev"
+		if o.Authorize != nil {
+			u, err := o.Authorize(r)
+			if err != nil {
+				log.Printf("[http] denied %s %s: %v", r.RemoteAddr, r.URL.Path, err)
+				http.Error(w, "forbidden: "+err.Error(), http.StatusForbidden)
+				return
+			}
+			user = u
+		}
+		// Browsers always send Origin on WebSocket upgrades and POSTs; reject
+		// cross-site ones so other web pages can't drive the keyboard.
+		if r.Method != http.MethodGet || r.Header.Get("Upgrade") != "" {
+			if origin := r.Header.Get("Origin"); origin != "" {
+				u, err := url.Parse(origin)
+				if err != nil || u.Host != r.Host {
+					http.Error(w, "cross-origin request rejected", http.StatusForbidden)
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), userKey{}, user)))
 	})
-}
-
-func (s *Server) handleScreenOff(w http.ResponseWriter, r *http.Request) {
-	if _, err := exec.LookPath("input"); err == nil {
-		_ = exec.CommandContext(r.Context(), "settings", "put", "system", "screen_brightness_mode", "0").Run()
-		_ = exec.CommandContext(r.Context(), "settings", "put", "system", "screen_brightness", "1").Run()
-		_ = exec.CommandContext(r.Context(), "input", "keyevent", "223").Run()
-		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "message": "Display sleep command sent"})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "message": "Mock/Host mode (Android input command not present)"})
 }
 
 type hidMessage struct {
-	Type    string   `json:"type"`
-	Code    string   `json:"code,omitempty"`
-	Codes   []string `json:"codes,omitempty"`
-	DX      int      `json:"dx,omitempty"`
-	DY      int      `json:"dy,omitempty"`
-	Button  int      `json:"button,omitempty"`
-	Delta   int      `json:"delta,omitempty"`
-	Text    string   `json:"text,omitempty"`
-	DelayMs int      `json:"delayMs,omitempty"`
+	Type   string   `json:"type"`
+	Code   string   `json:"code,omitempty"`
+	Codes  []string `json:"codes,omitempty"`
+	DX     int      `json:"dx,omitempty"`
+	DY     int      `json:"dy,omitempty"`
+	Button int      `json:"button,omitempty"`
+	Delta  int      `json:"delta,omitempty"`
+	Text   string   `json:"text,omitempty"`
+	Delay  int      `json:"delayMs,omitempty"`
 }
 
-func (s *Server) handleHIDWebSocket(w http.ResponseWriter, r *http.Request) {
-	if s.opts.HIDWriter == nil {
-		http.Error(w, "HID writer not configured", http.StatusServiceUnavailable)
-		return
-	}
-	conn, err := s.upgrader.Upgrade(w, r, nil)
+var upgrader = websocket.Upgrader{
+	// Origin is already validated in guard.
+	CheckOrigin: func(*http.Request) bool { return true },
+}
+
+func serveHID(w http.ResponseWriter, r *http.Request, o Options) {
+	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
-		log.Printf("[ws:hid] upgrade failed: %v", err)
 		return
 	}
 	defer conn.Close()
-
-	session := hid.NewSession(s.opts.HIDWriter, s.opts.IdleRelease)
-	// Key-Release Watchdog guarantee: unconditionally release all held keys/modifiers/buttons
-	// when the WebSocket disconnects, errors, or the request context cancels.
-	defer func() {
-		if err := session.Close(); err != nil {
-			log.Printf("[ws:hid] session close release error: %v", err)
+	var writeMu sync.Mutex // gorilla allows one concurrent writer; replies come from two goroutines
+	reply := func(typ string, err error) {
+		msg := map[string]any{"type": typ}
+		if err != nil {
+			msg["type"] = "error"
+			msg["error"] = err.Error()
 		}
-	}()
+		writeMu.Lock()
+		_ = conn.WriteJSON(msg)
+		writeMu.Unlock()
+	}
+	log.Printf("[hid] %s connected", userFrom(r.Context()))
+
+	// The session releases every held key/button on disconnect and after the
+	// idle timeout, so a dropped connection can never leave a key stuck down.
+	sess := hid.NewSession(o.HID, o.IdleRelease)
+	defer sess.Close()
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
+	// Typing long strings must not block key/mouse handling, so it runs separately.
+	typing := make(chan hidMessage, 4)
+	go func() {
+		for m := range typing {
+			var err error
+			if m.Type == "type" {
+				err = sess.TypeText(ctx, m.Text, int(hid.ClampInterKeyDelay(m.Delay)/time.Millisecond))
+			} else {
+				err = sess.Hotkey(ctx, m.Codes)
+			}
+			reply(m.Type, err)
+		}
+	}()
+	defer close(typing)
+
 	for {
-		var msg hidMessage
-		if err := conn.ReadJSON(&msg); err != nil {
-			// Normal close or abrupt disconnect — defer session.Close() guarantees all-zero release.
+		var m hidMessage
+		if err := conn.ReadJSON(&m); err != nil {
+			log.Printf("[hid] %s disconnected", userFrom(r.Context()))
 			return
 		}
-
-		var opErr error
-		switch msg.Type {
+		var err error
+		switch m.Type {
 		case "keydown":
-			opErr = session.KeyDown(msg.Code)
+			err = sess.KeyDown(m.Code)
 		case "keyup":
-			opErr = session.KeyUp(msg.Code)
+			err = sess.KeyUp(m.Code)
 		case "mousemove":
-			opErr = session.MouseMove(msg.DX, msg.DY)
+			err = sess.MouseMove(m.DX, m.DY)
 		case "mousedown":
-			opErr = session.MouseDown(msg.Button)
+			err = sess.MouseDown(m.Button)
 		case "mouseup":
-			opErr = session.MouseUp(msg.Button)
+			err = sess.MouseUp(m.Button)
 		case "wheel":
-			opErr = session.MouseWheel(msg.Delta)
-		case "hotkey":
-			opErr = session.Hotkey(ctx, msg.Codes)
-		case "type":
-			delayMs := int(hid.ClampInterKeyDelay(msg.DelayMs) / time.Millisecond)
-			opErr = session.TypeText(ctx, msg.Text, delayMs)
-			if opErr == nil {
-				_ = conn.WriteJSON(map[string]any{
-					"type":    "typed",
-					"chars":   len(msg.Text),
-					"delayMs": delayMs,
-				})
-			}
+			err = sess.MouseWheel(m.Delta)
 		case "release":
-			opErr = session.ReleaseAll()
+			err = sess.ReleaseAll()
+		case "type", "hotkey":
+			select {
+			case typing <- m:
+			default:
+				err = fmt.Errorf("busy typing; try again")
+			}
+		case "ping":
 		default:
-			opErr = fmt.Errorf("unknown HID message type %q", msg.Type)
+			err = fmt.Errorf("unknown message type %q", m.Type)
 		}
-
-		if opErr != nil {
-			_ = conn.WriteJSON(map[string]any{
-				"type":  "error",
-				"error": opErr.Error(),
-			})
+		if err != nil {
+			reply("error", err)
 		}
 	}
 }
 
-func (s *Server) handleDebugHIDLog(w http.ResponseWriter, r *http.Request) {
-	entries := s.opts.MockHID.Entries()
-	writeJSON(w, http.StatusOK, map[string]any{
-		"entries":       entries,
-		"keyboardCount": len(s.opts.MockHID.KeyboardReports()),
-		"mouseCount":    len(s.opts.MockHID.MouseReports()),
-	})
-}
-
-func (s *Server) handleDebugHIDLogReset(w http.ResponseWriter, r *http.Request) {
-	s.opts.MockHID.Reset()
-	writeJSON(w, http.StatusOK, map[string]any{"status": "reset"})
-}
-
-func writeJSON(w http.ResponseWriter, code int, v any) {
+func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
 }

@@ -1,161 +1,69 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-  <title>Pixel KVM — Remote Console</title>
-  <link rel="stylesheet" href="/styles.css">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pixel KVM</title>
+  <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-  <!-- Bearer Token Auth Gate -->
-  <div id="auth-gate" class="auth-gate" role="dialog" aria-modal="true" aria-labelledby="auth-title">
-    <div class="auth-card">
-      <div class="auth-logo">PIXEL KVM</div>
-      <h1 id="auth-title">Authenticate over Tailscale</h1>
-      <p class="auth-subtitle">Enter your Bearer token to access video, HID keyboard/mouse, and camera controls.</p>
-      <form id="auth-form">
-        <label for="auth-token-input">Bearer Token</label>
-        <input id="auth-token-input" type="password" autocomplete="current-password" placeholder="Enter PIXEL_KVM_TOKEN" required>
-        <div id="auth-error" class="auth-error" role="alert" hidden></div>
-        <button id="auth-submit-btn" type="submit" class="btn btn-primary btn-full">Connect to KVM</button>
-      </form>
+  <header>
+    <strong>Pixel KVM</strong>
+    <span class="pill" id="st-usb" title="USB connection to the target computer">USB …</span>
+    <span class="pill" id="st-cam" title="Camera bridge app">Camera …</span>
+    <span class="pill" id="st-ws" title="Keyboard/mouse channel">Input …</span>
+    <span class="spacer"></span>
+    <span id="st-user" class="muted"></span>
+  </header>
+
+  <div class="toolbar">
+    <button id="capture" class="primary" title="Capture mouse + keyboard. Press Esc to release (use the Esc button to send Esc).">Capture input</button>
+    <button data-hotkey="ControlLeft,AltLeft,Delete">Ctrl+Alt+Del</button>
+    <button data-hotkey="Escape">Esc</button>
+    <button data-hotkey="Tab">Tab</button>
+    <button data-hotkey="MetaLeft">Win</button>
+    <select id="fkey" title="Send a function key">
+      <option value="">F-key…</option>
+    </select>
+    <button id="release" title="Send all-keys-up">Release all</button>
+    <span class="sep"></span>
+    <button id="type-btn" title="Type text on the target (e.g. a password)">Type text…</button>
+    <span class="sep"></span>
+    <button id="rotate" title="Rotate video">⟳</button>
+    <button id="fullscreen" title="Fullscreen">⛶</button>
+    <button id="settings-btn">Camera ▾</button>
+  </div>
+
+  <div id="settings" class="panel" hidden>
+    <label>Resolution <select id="c-size"></select></label>
+    <label>FPS <select id="c-fps"><option>5</option><option>10</option><option>15</option><option>20</option><option>30</option></select></label>
+    <label>JPEG quality <input id="c-quality" type="range" min="40" max="95" step="5"> <span id="c-quality-v"></span></label>
+    <label>Lens <select id="c-lens"><option value="wide">Wide</option><option value="ultrawide">Ultrawide</option></select></label>
+    <label>Zoom <input id="c-zoom" type="range" min="1" max="8" step="0.05"> <span id="c-zoom-v"></span></label>
+    <label><input id="c-focus" type="checkbox"> Lock focus</label>
+    <label><input id="c-exposure" type="checkbox"> Lock exposure</label>
+    <label>Mouse speed <input id="m-speed" type="range" min="0.2" max="4" step="0.1"> <span id="m-speed-v"></span></label>
+  </div>
+
+  <dialog id="type-dlg">
+    <form method="dialog">
+      <p>Types ASCII text on the target as keystrokes.</p>
+      <textarea id="type-text" rows="3" autocomplete="off" spellcheck="false"></textarea>
+      <label>Delay per key <input id="type-delay" type="number" min="10" max="25" value="15"> ms</label>
+      <label><input id="type-enter" type="checkbox"> Press Enter afterwards</label>
+      <div class="row"><button value="cancel">Cancel</button><button id="type-go" value="ok" class="primary">Type</button></div>
+    </form>
+  </dialog>
+
+  <main id="stage">
+    <img id="video" alt="Camera feed" draggable="false">
+    <div id="hint">Click the video to capture keyboard &amp; mouse</div>
+    <div id="paused" hidden>
+      <p>Video paused after 20 minutes without input.</p>
+      <button id="start-video" class="primary">Start video</button>
     </div>
-  </div>
+  </main>
 
-  <!-- Main KVM Workspace -->
-  <div id="app-shell" class="app-shell" hidden>
-    <header class="topbar">
-      <div class="brand">
-        <span class="brand-dot"></span>
-        <strong>Pixel KVM</strong>
-        <span class="badge" id="hud-hid-state" data-testid="hud-hid-state">HID: Connecting</span>
-        <span class="badge" id="hud-webrtc-state" data-testid="hud-webrtc-state">WebRTC: Idle</span>
-      </div>
-
-      <div class="hud-stats">
-        <span class="stat-pill" id="hud-resolution" data-testid="hud-resolution">AUTO (3840x2160)</span>
-        <span class="stat-pill" id="hud-fps" data-testid="hud-fps">10 FPS</span>
-        <span class="stat-pill" id="hud-degradation" data-testid="hud-degradation">maintain-resolution</span>
-        <span class="stat-pill" id="hud-latency" data-testid="hud-latency">RTT: -- ms</span>
-      </div>
-
-      <div class="topbar-actions">
-        <button id="btn-pointer-lock" class="btn btn-sm" title="Capture desktop mouse and keyboard">Pointer Lock</button>
-        <button id="btn-touchpad-mode" class="btn btn-sm" title="Toggle mobile relative touch-trackpad">Touchpad</button>
-        <button id="btn-toggle-panel" class="btn btn-sm btn-primary">Controls</button>
-      </div>
-    </header>
-
-    <!-- BIOS Hotkey Toolbar -->
-    <nav class="hotkey-bar" aria-label="BIOS Hotkey Toolbar">
-      <span class="toolbar-label">BIOS Hotkeys:</span>
-      <button class="btn btn-hotkey" data-hotkey="Delete" data-testid="hotkey-del">Del</button>
-      <button class="btn btn-hotkey" data-hotkey="F2" data-testid="hotkey-f2">F2</button>
-      <button class="btn btn-hotkey" data-hotkey="F10" data-testid="hotkey-f10">F10</button>
-      <button class="btn btn-hotkey" data-hotkey="F12" data-testid="hotkey-f12">F12</button>
-      <button class="btn btn-hotkey" data-hotkey="Escape" data-testid="hotkey-esc">Esc</button>
-      <button class="btn btn-hotkey btn-warn" data-hotkey="ControlLeft,AltLeft,Delete" data-testid="hotkey-cad">Ctrl+Alt+Del</button>
-      <div class="spacer"></div>
-      <button id="btn-release-all" class="btn btn-sm btn-danger" data-testid="btn-release-all">Release All Keys</button>
-    </nav>
-
-    <main class="stage-layout">
-      <!-- Full-Viewport Video Stage -->
-      <section class="video-stage" id="video-stage">
-        <video id="kvm-video" autoplay playsinline muted></video>
-        <img id="kvm-snapshot-fallback" alt="KVM Camera Preview" hidden>
-
-        <!-- Mobile Touch-Trackpad Overlay -->
-        <div id="touchpad-overlay" class="touchpad-overlay" hidden>
-          <div class="touchpad-hint">Touch-Trackpad Active — Drag to move, tap to click, 2-finger drag to scroll</div>
-          <div class="touchpad-buttons">
-            <button id="btn-touch-left" class="btn btn-sm">Left Click</button>
-            <button id="btn-touch-middle" class="btn btn-sm">Middle</button>
-            <button id="btn-touch-right" class="btn btn-sm">Right Click</button>
-          </div>
-        </div>
-      </section>
-
-      <!-- Side Controls Panel -->
-      <aside id="camera-panel" class="controls-panel" aria-label="Camera, Password, and Power Controls">
-        <!-- Masked Type Password (1Password-friendly) -->
-        <section class="panel-section">
-          <h2>Type Password (HID)</h2>
-          <p class="hint">Types masked ASCII credentials via USB boot keyboard with explicit key-up releases.</p>
-          <div class="field-group">
-            <label for="password-input">Masked Input (1Password Autofill Ready)</label>
-            <input id="password-input" type="password" autocomplete="off" spellcheck="false" placeholder="Paste or autofill password">
-          </div>
-          <div class="field-group">
-            <div class="label-row">
-              <label for="type-delay-slider">Inter-Key Delay</label>
-              <span id="type-delay-value" class="mono">15 ms</span>
-            </div>
-            <input id="type-delay-slider" type="range" min="10" max="25" step="1" value="15">
-          </div>
-          <button id="btn-type-password" class="btn btn-primary btn-full" data-testid="btn-type-password">Type Password</button>
-          <div id="type-status" class="status-note" data-testid="type-status" aria-live="polite"></div>
-        </section>
-
-        <!-- Resolution-First Camera Controls -->
-        <section class="panel-section">
-          <h2>Camera Controls</h2>
-          <p class="hint">Resolution-first streaming (<code>maintain-resolution</code>): sacrifices FPS before text clarity.</p>
-
-          <div class="field-group">
-            <label for="ctrl-resolution">Resolution</label>
-            <select id="ctrl-resolution" data-testid="ctrl-resolution">
-              <option value="auto">Auto (Highest)</option>
-              <option value="2160p">2160p (4K)</option>
-              <option value="1440p">1440p (QHD)</option>
-              <option value="1080p">1080p (FHD)</option>
-              <option value="720p">720p (HD)</option>
-            </select>
-          </div>
-
-          <div class="field-group">
-            <label for="ctrl-fps">Target FPS</label>
-            <select id="ctrl-fps" data-testid="ctrl-fps">
-              <option value="5">5 FPS</option>
-              <option value="10" selected>10 FPS (Default)</option>
-              <option value="15">15 FPS</option>
-              <option value="20">20 FPS</option>
-              <option value="30">30 FPS</option>
-            </select>
-          </div>
-
-          <div class="field-group">
-            <div class="label-row">
-              <label for="ctrl-zoom">Digital Zoom</label>
-              <span id="ctrl-zoom-value" class="mono" data-testid="ctrl-zoom-value">1.0x</span>
-            </div>
-            <input id="ctrl-zoom" data-testid="ctrl-zoom" type="range" min="1.0" max="4.0" step="0.1" value="1.0">
-          </div>
-
-          <div class="toggle-row">
-            <label class="toggle">
-              <input id="ctrl-focus-lock" data-testid="ctrl-focus-lock" type="checkbox">
-              <span>Focus Lock (AF)</span>
-            </label>
-            <label class="toggle">
-              <input id="ctrl-exposure-lock" data-testid="ctrl-exposure-lock" type="checkbox">
-              <span>Exposure Lock (AE)</span>
-            </label>
-          </div>
-          <div id="camera-status" class="status-note" data-testid="camera-status" aria-live="polite"></div>
-        </section>
-
-        <!-- Power & Screen-Off Status -->
-        <section class="panel-section">
-          <h2>Power &amp; Display</h2>
-          <div id="power-status" class="power-box mono" data-testid="power-status">Loading power status...</div>
-          <button id="btn-screen-off" class="btn btn-sm btn-full" data-testid="btn-screen-off">Turn Pixel Screen Off</button>
-          <button id="btn-reconnect-video" class="btn btn-sm btn-full" style="margin-top: 8px;">Reconnect WebRTC</button>
-        </section>
-      </aside>
-    </main>
-  </div>
-
-  <script src="/app.js"></script>
+  <script src="app.js"></script>
 </body>
 </html>

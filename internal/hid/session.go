@@ -119,7 +119,16 @@ func (s *Session) MouseMove(dx, dy int) error {
 	if s.closed {
 		return fmt.Errorf("hid session closed")
 	}
-	err := s.writer.WriteMouse(BuildMouseReport(s.mouseButtons, dx, dy, 0))
+	// Each report carries at most ±127 per axis; split large moves so none is lost.
+	var err error
+	for dx != 0 || dy != 0 {
+		stepX, stepY := int(ClampInt8(dx)), int(ClampInt8(dy))
+		if err = s.writer.WriteMouse(BuildMouseReport(s.mouseButtons, stepX, stepY, 0)); err != nil {
+			break
+		}
+		dx -= stepX
+		dy -= stepY
+	}
 	s.resetWatchdogLocked()
 	return err
 }

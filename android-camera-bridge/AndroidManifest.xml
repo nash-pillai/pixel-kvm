@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.pixelkvm.bridge">
+
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- directBootAware: must run after a reboot before anyone unlocks the phone.
+         The app stores nothing, so it doesn't need credential-protected storage. -->
+    <application android:label="Pixel KVM Camera" android:allowBackup="false"
+        android:directBootAware="true">
+        <!-- Not exported: only root (the pixel-kvm daemon) can start it and set its key. -->
+        <service
+            android:name=".BridgeService"
+            android:exported="false"
+            android:directBootAware="true"
+            android:foregroundServiceType="camera" />
+    </application>
+</manifest>

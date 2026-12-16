@@ -1,181 +1,241 @@
+// pixel-kvm turns a rooted Android phone into a USB KVM reachable only over Tailscale.
+//
+// On the phone it (1) adds a boot keyboard + mouse to Android's USB gadget,
+// (2) joins your tailnet as its own node with tsnet (no Tailscale app needed),
+// and (3) serves a web UI that streams the camera bridge app's MJPEG feed and
+// forwards keyboard/mouse input. Only the tailnet user who logged the node in
+// (plus any --allow users) can connect.
 package main
 
 import (
 	"context"
+	"errors"
 	"flag"
+	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"slices"
+	"strings"
 	"syscall"
 	"time"
 
-	"github.com/honey-raccoon/pixel-kvm/internal/auth"
-	"github.com/honey-raccoon/pixel-kvm/internal/camera"
+	"tailscale.com/client/local"
+	"tailscale.com/tsnet"
+
+	"github.com/honey-raccoon/pixel-kvm/internal/bridge"
 	"github.com/honey-raccoon/pixel-kvm/internal/hid"
-	"github.com/honey-raccoon/pixel-kvm/internal/netutil"
 	"github.com/honey-raccoon/pixel-kvm/internal/server"
-	"github.com/honey-raccoon/pixel-kvm/internal/webrtc"
 )
 
 func main() {
 	var (
-		listen          = flag.String("listen", ":8443", "HTTP/HTTPS listen address (host:port)")
-		bindTailscale   = flag.Bool("bind-tailscale", false, "Auto-detect and bind to Tailscale IPv4 (100.64.0.0/10 on tailscale0/tun0)")
-		token           = flag.String("token", os.Getenv("PIXEL_KVM_TOKEN"), "Bearer auth token (or set PIXEL_KVM_TOKEN)")
-		devInsecure     = flag.Bool("dev-insecure", false, "Allow starting without a Bearer token (local development only)")
-		tlsCert         = flag.String("tls-cert", "", "Path to TLS server certificate PEM")
-		tlsKey          = flag.String("tls-key", "", "Path to TLS server private key PEM")
-		tlsClientCA     = flag.String("tls-client-ca", "", "Path to client CA PEM for mutual TLS (mTLS)")
-		hidKbd          = flag.String("hid-kbd", "/dev/hidg0", "USB ConfigFS HID keyboard device path")
-		hidMouse        = flag.String("hid-mouse", "/dev/hidg1", "USB ConfigFS HID mouse device path")
-		mockHID         = flag.Bool("mock-hid", false, "Use in-memory mock HID sink instead of /dev/hidg0 and /dev/hidg1")
-		cameraBackend   = flag.String("camera-backend", "bridge", "Camera video backend: bridge, ffmpeg, or mock")
-		mockCamera      = flag.Bool("mock-camera", false, "Shorthand for --camera-backend=mock (synthetic UEFI/BIOS feed)")
-		cameraInput     = flag.String("camera-input", "", "Input URL or device for ffmpeg backend (e.g. http://127.0.0.1:18080/stream)")
-		cameraBridgeURL = flag.String("camera-bridge-url", "http://127.0.0.1:18080", "Localhost URL of Android Camera2 bridge")
-		resolution      = flag.String("resolution", camera.DefaultResolution, "Initial camera resolution (auto, 2160p, 1440p, 1080p, 720p)")
-		fps             = flag.Int("fps", camera.DefaultFPS, "Initial target FPS (5, 10, 15, 20, 30)")
-		idleRelease     = flag.Duration("idle-release", 30*time.Second, "Key-Release Watchdog idle timeout")
+		dev       = flag.String("dev", "", "Local dev mode: serve on this address (e.g. 127.0.0.1:8080) with mock HID and camera, no Tailscale")
+		stateDir  = flag.String("state-dir", "/data/adb/pixel-kvm", "Directory for Tailscale state")
+		hostname  = flag.String("hostname", "pixel-kvm", "Tailscale machine name")
+		allow     = flag.String("allow", "", "Comma-separated extra Tailscale logins allowed to connect (the node's owner is always allowed); '*' allows the whole tailnet")
+		gadgetDir = flag.String("gadget", "/config/usb_gadget/g1", "configfs USB gadget to add HID functions to")
+		bridgeURL = flag.String("bridge-url", "http://127.0.0.1:18080", "Camera bridge app address")
+		bridgeAPK = flag.String("bridge-apk", "", "Camera bridge APK to install/update automatically (the module passes its copy)")
+		adbPort   = flag.Int("adb-port", 5555, "Expose adb on this tailnet port (0 disables); same access rules as the web UI")
+		idle      = flag.Duration("idle-release", 30*time.Second, "Release held keys after this long without input")
 	)
 	flag.Parse()
-
-	// 1. Validate authentication & optional mTLS
-	authCfg := auth.Config{
-		Token:       *token,
-		DevInsecure: *devInsecure,
-		TLSCertFile: *tlsCert,
-		TLSKeyFile:  *tlsKey,
-		TLSClientCA: *tlsClientCA,
-	}
-	authenticator, err := auth.New(authCfg)
-	if err != nil {
-		log.Fatalf("[pixel-kvm] auth error: %v", err)
-	}
-	tlsCfg, err := authCfg.BuildTLSConfig()
-	if err != nil {
-		log.Fatalf("[pixel-kvm] tls error: %v", err)
-	}
-
-	// 2. Resolve Tailscale-only or explicit listen address
-	listenRes, err := netutil.ResolveListenAddr(*listen, *bindTailscale)
-	if err != nil {
-		log.Fatalf("[pixel-kvm] listen address error: %v", err)
-	}
-	if listenRes.Warning != "" {
-		log.Printf("[pixel-kvm] WARN: %s", listenRes.Warning)
-	}
-
-	// 3. Initialize HID writer (/dev/hidg0 + /dev/hidg1 or --mock-hid)
-	var (
-		hidWriter hid.Writer
-		mockSink  *hid.MockWriter
-		hidMode   = "device"
-	)
-	if *mockHID {
-		mockSink = hid.NewMockWriter(2000)
-		hidWriter = mockSink
-		hidMode = "mock"
-		log.Printf("[pixel-kvm] HID mode: mock (in-memory sink)")
-	} else {
-		dw, err := hid.OpenDevices(*hidKbd, *hidMouse)
-		if err != nil {
-			log.Fatalf("[pixel-kvm] failed to open HID devices (%s, %s): %v", *hidKbd, *hidMouse, err)
-		}
-		hidWriter = dw
-		log.Printf("[pixel-kvm] HID mode: device (%s, %s)", *hidKbd, *hidMouse)
-	}
-	defer func() {
-		if err := hidWriter.Close(); err != nil {
-			log.Printf("[pixel-kvm] HID close error: %v", err)
-		}
-	}()
-
-	// 4. Initialize Resolution-First Camera Controller, Video Source & Pion WebRTC Manager
-	backend := *cameraBackend
-	if *mockCamera {
-		backend = "mock"
-	}
-	bridgeURL := *cameraBridgeURL
-	if backend == "mock" {
-		bridgeURL = ""
-	}
-	camCtrl := camera.NewController(backend, *resolution, *fps, bridgeURL)
-
-	var videoSrc camera.VideoSource
-	switch backend {
-	case "mock":
-		videoSrc = camera.NewMockSource(camCtrl)
-	case "ffmpeg", "bridge":
-		videoSrc = camera.NewFFmpegSource(camCtrl, *cameraInput, bridgeURL)
-	default:
-		log.Fatalf("[pixel-kvm] unknown --camera-backend %q (valid: mock, ffmpeg, bridge)", backend)
-	}
-
-	rtcMgr, err := webrtc.NewManager(camCtrl)
-	if err != nil {
-		log.Fatalf("[pixel-kvm] webrtc manager init failed: %v", err)
-	}
-	defer rtcMgr.Close()
+	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	go func() {
-		if err := videoSrc.Start(ctx, rtcMgr.VideoTrack()); err != nil && ctx.Err() == nil {
-			log.Printf("[pixel-kvm] video source stopped: %v", err)
-		}
-	}()
+	if *dev != "" {
+		runDev(ctx, *dev, *idle)
+		return
+	}
 
-	// 5. Start HTTP/HTTPS Server
-	kvmServer := server.New(server.Options{
-		Auth:          authenticator,
-		HIDWriter:     hidWriter,
-		MockHID:       mockSink,
-		CameraCtrl:    camCtrl,
-		VideoSource:   videoSrc,
-		WebRTC:        rtcMgr,
-		IdleRelease:   *idleRelease,
-		TailscaleIP:   listenRes.TailscaleIP,
-		TailscaleBind: listenRes.BoundToTS,
-		HIDMode:       hidMode,
-		CameraBackend: backend,
+	// Android 14+ keeps CA certs in the conscrypt APEX, where Go doesn't look;
+	// without them the Let's Encrypt cert for :443 can't be fetched.
+	if os.Getenv("SSL_CERT_DIR") == "" {
+		if _, err := os.Stat("/apex/com.android.conscrypt/cacerts"); err == nil {
+			os.Setenv("SSL_CERT_DIR", "/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts")
+		}
+	}
+	// Android has no /etc/resolv.conf; give Go's resolver a real DNS server.
+	if _, err := os.Stat("/etc/resolv.conf"); err != nil {
+		net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, "1.1.1.1:53")
+		}}
+	}
+	holdWakelock()
+
+	// Before touching HID: enabling adb over TCP may re-bind the USB gadget.
+	adbOK := true
+	if err := setupADBTCP(*adbPort); err != nil {
+		log.Printf("[adb] %v; remote adb disabled", err)
+		adbOK = false
+	}
+
+	g := hid.Gadget{Root: *gadgetDir}
+	kbd, mouse, err := g.Ensure()
+	if err != nil {
+		log.Fatalf("USB gadget: %v", err)
+	}
+	w, err := hid.OpenDevices(kbd, mouse)
+	if err != nil {
+		log.Fatalf("HID: %v", err)
+	}
+	defer w.Close()
+	log.Printf("HID keyboard %s, mouse %s", kbd, mouse)
+	go keepGadget(ctx, g)
+
+	ts := &tsnet.Server{
+		Hostname: *hostname,
+		Dir:      filepath.Join(*stateDir, "tailscale"),
+		AuthKey:  os.Getenv("TS_AUTHKEY"),
+		Logf:     func(string, ...any) {}, // tsnet is very chatty
+		UserLogf: func(f string, a ...any) {
+			msg := fmt.Sprintf(f, a...)
+			log.Print("tailscale: " + msg)
+			if i := strings.Index(msg, "https://login.tailscale.com/"); i >= 0 {
+				_ = os.WriteFile(filepath.Join(*stateDir, "login-url"), []byte(strings.Fields(msg[i:])[0]+"\n"), 0o600)
+			}
+		},
+	}
+	defer ts.Close()
+	if err := ts.Start(); err != nil {
+		log.Fatalf("tailscale: %v", err)
+	}
+	lc, err := ts.LocalClient()
+	if err != nil {
+		log.Fatalf("tailscale: %v", err)
+	}
+	st, err := ts.Up(ctx) // blocks until logged in; prints the login URL first
+	if err != nil {
+		log.Fatalf("tailscale: %v", err)
+	}
+	_ = os.Remove(filepath.Join(*stateDir, "login-url"))
+	ips := st.TailscaleIPs
+	fqdn := strings.TrimSuffix(st.Self.DNSName, ".")
+	log.Printf("tailscale up: http://%s/ (%v)", fqdn, ips)
+
+	allowed := splitList(*allow)
+	authz := authorizer(lc, allowed)
+	if *adbPort > 0 && adbOK {
+		go serveADB(ctx, ts, *adbPort, authz)
+	}
+	br := bridge.New(*bridgeURL, bridge.AndroidStarter(*bridgeAPK, *stateDir))
+	h := server.Handler(server.Options{
+		HID:         w,
+		Bridge:      br,
+		IdleRelease: *idle,
+		Authorize:   func(r *http.Request) (string, error) { return authz(r.Context(), r.RemoteAddr) },
+		AllowHost: func(host string) bool {
+			if ip := net.ParseIP(host); ip != nil {
+				return true // literal tailnet IPs can't be DNS-rebound
+			}
+			return strings.EqualFold(host, *hostname) || strings.EqualFold(host, fqdn)
+		},
+		Status: func() map[string]any {
+			return map[string]any{"hostname": fqdn, "usbHost": g.HostState(), "hid": g.Linked()}
+		},
 	})
 
-	httpSrv := &http.Server{
-		Addr:              listenRes.ListenAddr,
-		Handler:           kvmServer.Handler(),
-		TLSConfig:         tlsCfg,
-		ReadHeaderTimeout: 10 * time.Second,
+	ln, err := ts.Listen("tcp", ":80")
+	if err != nil {
+		log.Fatalf("listen: %v", err)
 	}
-
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
-		<-ctx.Done()
-		log.Printf("[pixel-kvm] shutting down cleanly and releasing all HID keys...")
-		_ = hidWriter.ReleaseAll()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = httpSrv.Shutdown(shutdownCtx)
+		// HTTPS works only if HTTPS certificates are enabled for the tailnet.
+		if tln, err := ts.ListenTLS("tcp", ":443"); err == nil {
+			_ = srv.Serve(tln)
+		}
 	}()
+	go func() { <-ctx.Done(); _ = srv.Close() }()
+	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatalf("serve: %v", err)
+	}
+	_ = w.ReleaseAll()
+}
 
-	scheme := "http"
-	if tlsCfg != nil {
-		scheme = "https"
+// authorizer allows the node's owner, anyone in allowed, or everyone if allowed
+// has "*". It returns the caller's login name.
+func authorizer(lc *local.Client, allowed []string) func(ctx context.Context, remoteAddr string) (string, error) {
+	return func(ctx context.Context, remoteAddr string) (string, error) {
+		who, err := lc.WhoIs(ctx, remoteAddr)
+		if err != nil {
+			return "", fmt.Errorf("unknown tailnet peer: %w", err)
+		}
+		login := who.UserProfile.LoginName
+		if slices.Contains(allowed, "*") || slices.Contains(allowed, strings.ToLower(login)) {
+			return login, nil
+		}
+		st, err := lc.StatusWithoutPeers(ctx)
+		if err == nil && st.Self != nil && who.Node.User == st.Self.UserID && !who.Node.IsTagged() {
+			return login, nil
+		}
+		return "", fmt.Errorf("%s is not allowed (add with --allow)", login)
 	}
-	ctrlNow := camCtrl.Get()
-	log.Printf("[pixel-kvm] listening on %s://%s (tailscale=%v, camera=%s %s %dx%d@%dfps %s, auth=%v)",
-		scheme, listenRes.ListenAddr, listenRes.BoundToTS, backend,
-		ctrlNow.Resolution, ctrlNow.Width, ctrlNow.Height, ctrlNow.FPS,
-		ctrlNow.DegradationPreference, authenticator.Enabled(),
-	)
+}
 
-	var serveErr error
-	if tlsCfg != nil {
-		serveErr = httpSrv.ListenAndServeTLS(*tlsCert, *tlsKey)
-	} else {
-		serveErr = httpSrv.ListenAndServe()
+// keepGadget re-adds the HID functions if Android's USB HAL rebuilds the gadget
+// (e.g. after toggling USB modes in Settings).
+func keepGadget(ctx context.Context, g hid.Gadget) {
+	t := time.NewTicker(5 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if !g.Linked() {
+				log.Printf("HID functions were unlinked; re-adding")
+				if _, _, err := g.Ensure(); err != nil {
+					log.Printf("USB gadget: %v", err)
+				}
+			}
+		}
 	}
-	if serveErr != nil && serveErr != http.ErrServerClosed {
-		log.Fatalf("[pixel-kvm] server error: %v", serveErr)
+}
+
+// holdWakelock keeps the CPU awake so the KVM stays reachable with the screen off.
+func holdWakelock() {
+	if err := os.WriteFile("/sys/power/wake_lock", []byte("pixel_kvm"), 0o644); err != nil {
+		log.Printf("wakelock: %v", err)
 	}
+}
+
+func runDev(ctx context.Context, addr string, idle time.Duration) {
+	mock := hid.NewMockWriter(2000)
+	mockLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		log.Fatal(err)
+	}
+	br := bridge.New("http://"+mockLn.Addr().String(), nil)
+	go http.Serve(mockLn, bridge.NewMock(br.Key))
+	h := server.Handler(server.Options{
+		HID: mock, MockHID: mock, Bridge: br, IdleRelease: idle,
+		AllowHost: func(host string) bool { return host == "localhost" || net.ParseIP(host) != nil },
+		Status: func() map[string]any {
+			return map[string]any{"hostname": "dev", "usbHost": "mock", "hid": true}
+		},
+	})
+	srv := &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 10 * time.Second}
+	go func() { <-ctx.Done(); _ = srv.Close() }()
+	log.Printf("dev mode: http://%s/ (mock HID + camera)", addr)
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
+}
+
+func splitList(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.ToLower(strings.TrimSpace(p)); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }

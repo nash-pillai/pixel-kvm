@@ -3,7 +3,7 @@ package hid
 // KeyboardReportDescriptor is the exact 63-byte standard USB HID 1.11 Appendix B.1
 // Boot Interface Keyboard report descriptor (8-byte input report: 1 modifier byte,
 // 1 reserved byte, 6-key rollover array; plus 5-bit LED output report).
-// Matches scripts/usb-gadget-enable.sh byte-for-byte for BIOS/UEFI compatibility.
+// The kernel hid function exposes this as /dev/hidg0 (see gadget.go).
 var KeyboardReportDescriptor = []byte{
 	0x05, 0x01, // Usage Page (Generic Desktop Ctrls)
 	0x09, 0x06, // Usage (Keyboard)
@@ -41,7 +41,7 @@ var KeyboardReportDescriptor = []byte{
 
 // MouseReportDescriptor is the standard 52-byte USB HID Relative Mouse + Scroll Wheel
 // report descriptor (4-byte input report: 3 buttons + 5-bit pad, rel X, rel Y, rel Wheel).
-// Matches scripts/usb-gadget-enable.sh byte-for-byte.
+// Exposed as /dev/hidg1 (see gadget.go).
 var MouseReportDescriptor = []byte{
 	0x05, 0x01, // Usage Page (Generic Desktop Ctrls)
 	0x09, 0x02, // Usage (Mouse)

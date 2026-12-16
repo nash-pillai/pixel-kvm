@@ -1,111 +1,130 @@
 # Pixel KVM
 
-Turn a rooted Google Pixel 4a (`sunfish`) or Pixel 6a (`bluejay`) into a secure, out-of-band IP-KVM over **Tailscale** using Linux USB ConfigFS (Composite Boot Keyboard + Relative Mouse + USB Ethernet Tether) and a resolution-first WebRTC rear-camera feed.
-
-## Architecture
+Turn a rooted Android phone (tested on a Pixel 6a, Android 17, Magisk 31) into an
+IP-KVM: plug its USB-C port into a computer, point the rear camera at that
+computer's screen, and control it from a browser anywhere on your tailnet. It
+works in BIOS/UEFI as well as in the OS.
 
 ```
-Remote Browser (Desktop / Mobile over Tailscale 100.64.0.0/10)
-        │  HTTPS / WSS (Bearer Token + optional mTLS)
-        ▼
-┌──────────────────────────────────────────────────────────┐
-│ Pixel 4a / 6a (Rooted Android + Tailscale)               │
-│                                                          │
-│  pixel-kvm (Go static ARM64 binary + //go:embed Web UI)  │
-│   ├── internal/netutil  (--bind-tailscale 100.64.0.0/10) │
-│   ├── internal/auth     (constant-time Bearer + mTLS)    │
-│   ├── internal/webrtc   (Pion WebRTC v4 VP8,             │
-│   │                      maintain-resolution)            │
-│   ├── internal/camera   (Auto up to 4K, 10 FPS default,  │
-│   │                      Focus/Exposure Lock, 1x–4x)     │
-│   └── internal/hid      (/dev/hidg0, /dev/hidg1,         │
-│                          32+ char typer, watchdog)       │
-│                                                          │
-│  android-camera-bridge (Kotlin Camera2 -> 127.0.0.1:18080)│
-│  scripts/ + magisk-module/ (ConfigFS + iptables NAT)     │
-└──────────────┬───────────────────────────┬───────────────┘
-               │ USB-C Data + Power        │ rndis0 / ncm0 (NAT)
-               ▼                           ▼
-         Target PC (BIOS/UEFI + OS)   Internet via wlan0/5G
-         (BLOCKED from KVM port 8443)
+Browser (any tailnet device) ──Tailscale──▶ Pixel ──USB-C──▶ Target computer
+                                            │ boot keyboard + mouse (HID gadget)
+                                            └ rear camera ──▶ MJPEG video
 ```
 
-## Key Design Principles
+## How it works
 
-1. **Tailscale-Only Networking**: Assumes the Tailscale app is installed and connected on the Pixel. Run with `--bind-tailscale` to auto-detect and bind exclusively to the Tailscale `100.64.0.0/10` (`tailscale0`/`tun0`) IPv4 interface. `scripts/tether-nat.sh` configures `iptables` NAT from `rndis0`/`ncm0` out through `wlan0`/`rmnet_data0` while strictly dropping all traffic from the target PC to the KVM control port (`8443`) and local camera bridge (`18080`).
-2. **Resolution-First Video Streaming**: Does **not** default to 720p. Defaults to `Auto (Highest)` (up to 4K `3840x2160` or `1920x1080` depending on camera hardware) at `10 FPS` with WebRTC `degradationPreference: "maintain-resolution"`, sacrificing frame rate first so BIOS/UEFI and OS text stays sharp and legible. Resolution (`Auto`, `2160p`, `1440p`, `1080p`, `720p`), Target FPS (`5`, `10`, `15`, `20`, `30`), Focus Lock, Exposure Lock, and Digital Zoom (`1.0x–4.0x`) are all live-configurable from the Web UI.
-3. **BIOS-Compatible USB HID & Stuck-Key Safety**: Exposes a 63-byte Boot Interface Keyboard (`hid.usb0`, `protocol=1, subclass=1`) and 52-byte Relative Mouse (`hid.usb1`, `protocol=2, subclass=1`) alongside `rndis.usb0` or `ncm.usb0`. Includes a 32+ character ASCII String-to-HID Typer (1Password-friendly, configurable `10–25ms` inter-key delay with explicit key-up between every character) and a **Key-Release Watchdog** that guarantees all-zero keyboard and mouse release reports on WebSocket disconnect, error, or idle timeout.
+Three pieces, packaged as one Magisk module:
 
-## Quickstart (Local Mock Mode)
+- **`pixel-kvm` (Go, runs as root).** It adds a boot-protocol keyboard and a
+  relative mouse to the USB gadget Android already manages
+  (`/config/usb_gadget/g1`), next to `adb`, so ADB keeps working. It also joins
+  your tailnet as its own machine, `pixel-kvm`, using
+  [`tsnet`](https://tailscale.com/kb/1244/tsnet), so you don't need the
+  Tailscale app or a VPN slot, and it comes up after a reboot before anyone
+  unlocks the phone. Finally, it serves the web UI on that tailnet address
+  only (HTTP on :80, HTTPS with a Let's Encrypt cert on :443). Nothing listens
+  on Wi-Fi, mobile data or USB.
+- **Camera bridge app (`android-camera-bridge/`, ~500 lines of Java, no
+  dependencies).** A foreground service that streams the rear camera as MJPEG on
+  `127.0.0.1:18080`, guarded by a random key the daemon passes in when it starts
+  the app. The camera only runs while someone is watching. It is
+  `directBootAware`, so it works after a reboot before the phone has been
+  unlocked.
+- **Magisk module (`magisk/`).** It keeps the daemon running and restarts it if
+  it exits. The daemon installs or updates the camera app when its APK changes.
+  A daemon binary that stays up for 60 s is saved as known-good. If a new binary
+  dies within 60 s three times in a row, the module restores the known-good one.
+  Without that, a broken update would also take down remote ADB (below).
 
-Test the entire stack on Linux/macOS without a Pixel or root access using `--mock-hid --mock-camera`:
+**Who can connect:** only the Tailscale user who logged the node in. Add others
+with `--allow alice@example.com` (or `--allow '*'` for the whole tailnet). The
+server also rejects unexpected `Host` headers (DNS rebinding) and cross-origin
+WebSocket and POST requests (CSRF), so other web pages can't type on your
+target.
+
+**Remote ADB:** the daemon forwards port 5555 on its tailnet address to `adbd`
+on the phone's loopback, with the same owner-only check as the web UI. Connect
+with `adb connect pixel-kvm:5555`. Firewall rules (iptables and ip6tables)
+drop port 5555 on every interface except loopback, so ADB isn't open on Wi-Fi.
+Disable it with `--adb-port=0`.
+
+**Input safety:** every held key and button is released when the browser
+disconnects, after 30 s with no input, and when the window loses focus. HID
+writes time out instead of blocking when the target isn't polling, for example
+when it's unplugged or asleep.
+
+## Using it
+
+Open `http://pixel-kvm/` (or `https://pixel-kvm.<tailnet>.ts.net/`) from any
+device on your tailnet.
+
+- Click the video to capture the mouse and keyboard (pointer lock). Press
+  **Esc** to release them; the Esc button sends Esc to the target.
+- Toolbar buttons send Ctrl+Alt+Del, Esc, Tab, Win and F1–F12.
+- **Type text…** types an ASCII string as keystrokes, e.g. a password from your
+  password manager.
+- **Camera ▾** sets resolution (up to 4032×3024), FPS, JPEG quality, lens
+  (wide or ultrawide), zoom (0.6×–7× on a Pixel 6a; below 1× is the ultrawide),
+  focus lock and exposure lock. ⟳ rotates the video, ⛶ goes fullscreen.
+- Video only streams while someone is watching. It stops when the tab has been
+  in the background for 5 minutes and resumes when you come back. It also stops
+  after 20 minutes without keyboard or mouse input, even in the foreground;
+  click **Start video** to resume. The camera turns off 10 s after the last
+  viewer leaves.
+- On touch devices the video acts as a trackpad: drag to move, tap to click,
+  two-finger tap to right-click.
+
+## Building and installing
+
+Everything builds with plain tools from `shell.nix`: Go, a JDK and the Android
+build tools. Gradle isn't needed.
 
 ```bash
-make build
-./bin/pixel-kvm \
-  --listen 127.0.0.1:8443 \
-  --token "replace-with-strong-secret" \
-  --mock-hid \
-  --mock-camera
+nix-shell
+make test       # go vet + go test -race
+make dev        # whole stack locally with mock HID + camera: http://127.0.0.1:8080
+make install    # build the module, install it with Magisk, and reboot the phone
+make login-url  # first boot only: open this URL to add the phone to your tailnet
+make deploy     # later updates: swap the binary, app and service script in place, no reboot
+make logs
 ```
 
-Open `http://127.0.0.1:8443` in your browser and enter your Bearer token.
+`make deploy` works over remote ADB, so the phone doesn't need to be plugged
+into your machine. If it's also attached over USB, choose the connection with
+`ANDROID_SERIAL=pixel-kvm.<tailnet>.ts.net:5555 make deploy`. The adb
+connection drops when the daemon restarts at the end of a deploy, and the
+resulting error is ignored. Changes to `service.sh` take effect on the next
+reboot.
 
-## Deploying to Pixel 4a / 6a
+The phone needs:
 
-1. Verify kernel ConfigFS HID + RNDIS/NCM support (see [`docs/KERNEL_SETUP.md`](docs/KERNEL_SETUP.md)):
-   ```bash
-   adb shell su -c /data/local/tmp/check-kernel.sh
-   ```
-2. Cross-compile the static Android ARM64 binary:
-   ```bash
-   make build-android-arm64
-   adb push bin/pixel-kvm-android-arm64 /data/local/tmp/pixel-kvm
-   ```
-3. Enable the composite USB gadget + NAT isolation via `magisk-module/toggle-kvm.sh`:
-   ```bash
-   adb shell su -c "/data/adb/modules/pixel_kvm_gadget/toggle-kvm.sh on --net rndis --upstream wlan0"
-   ```
-4. Launch the Kotlin Camera2 bridge (`android-camera-bridge/`) on the Pixel and start `pixel-kvm` bound to Tailscale:
-   ```bash
-   PIXEL_KVM_TOKEN="$(openssl rand -hex 24)" \
-   /data/local/tmp/pixel-kvm \
-     --bind-tailscale \
-     --listen :8443 \
-     --camera-backend bridge \
-     --camera-bridge-url http://127.0.0.1:18080 \
-     --resolution auto \
-     --fps 10
-   ```
-5. Keep the OLED screen off during long sessions to stay within the 2.5W USB-A power budget:
-   ```bash
-   adb shell su -c "/data/local/tmp/power-manage.sh screen-off"
-   ```
+- Magisk (or a compatible root solution).
+- A kernel with `CONFIG_USB_CONFIGFS_F_HID=y`. Stock Pixel 6a GKI kernels have it:
+  check with `adb shell zcat /proc/config.gz | grep F_HID`.
+- Internet access (Wi-Fi or mobile data) for Tailscale.
 
-## CLI Flags
+The Tailscale login link also shows up when you tap the module's action button
+in the Magisk app. Extra daemon flags (`--allow`, `--hostname`, …) go in
+`/data/adb/pixel-kvm/args` on the phone. To use a pre-auth key instead of the
+login link, set `TS_AUTHKEY` in the daemon's environment.
 
-| Flag | Default | Description |
-|------|---------|-------------|
-| `--listen` | `:8443` | HTTP/HTTPS listen address (`host:port`) |
-| `--bind-tailscale` | `false` | Auto-detect and bind to Tailscale `100.64.0.0/10` (`tailscale0`/`tun0`) IPv4 |
-| `--token` | `$PIXEL_KVM_TOKEN` | Bearer token (required unless `--dev-insecure`) |
-| `--dev-insecure` | `false` | Allow starting without auth token (local dev only) |
-| `--tls-cert`, `--tls-key`, `--tls-client-ca` | `""` | Enable TLS and optional mutual TLS (mTLS) |
-| `--hid-kbd`, `--hid-mouse` | `/dev/hidg0`, `/dev/hidg1` | ConfigFS HID character device paths |
-| `--mock-hid` | `false` | Use in-memory mock HID sink (enables `/api/debug/hid-log`) |
-| `--camera-backend` | `bridge` | Video backend: `bridge`, `ffmpeg`, or `mock` |
-| `--mock-camera` | `false` | Shorthand for `--camera-backend=mock` (UEFI/BIOS test pattern) |
-| `--resolution` | `auto` | Initial resolution (`auto`, `2160p`, `1440p`, `1080p`, `720p`) |
-| `--fps` | `10` | Initial target FPS (`5`, `10`, `15`, `20`, `30`) |
-| `--idle-release` | `30s` | Key-Release Watchdog idle timeout |
+## Notes
 
-## Testing & Verification
-
-```bash
-go vet ./...
-make test          # go test -race -v ./...
-make test-scripts  # bash -n scripts/*.sh magisk-module/*.sh
-make test-e2e      # Playwright E2E against compiled binary in mock mode
-```
-
-See [`docs/VERIFICATION.md`](docs/VERIFICATION.md) for the full Phase 5 hardware & software verification checklist.
+- The daemon holds a wakelock so the KVM stays reachable with the screen off.
+  Expect the phone to drain its battery if the target's USB port can't supply
+  enough power.
+- A 1080p frame is roughly 80–250 KB, so 10 fps is about 1–2.5 MB/s. Lower the
+  JPEG quality or resolution on slow links.
+- The mouse is relative, so the target's pointer acceleration applies. Turn the
+  mouse speed down in the camera panel if it overshoots.
+- **Kernel bug:** the Pixel 6a's GKI 6.1 kernel lacks the upstream fix
+  "usb: gadget: f_hid: fix f_hidg lifetime vs cdev" (Linux 6.2). If the USB
+  gadget re-binds (an `adbd` restart or a USB mode change) while a process
+  has `/dev/hidg*` open, closing that file panics the phone. The daemon
+  therefore opens, writes and closes the device for every report and never
+  keeps it open. It also restarts `adbd` at most once, when remote ADB is first
+  enabled, and does that before it touches HID. Plugging and unplugging the
+  cable is safe. A USB mode change at the exact moment of a write is the
+  remaining risk.
+- To uninstall, remove the module in Magisk and reboot. That also uninstalls the
+  camera app and deletes the Tailscale state.

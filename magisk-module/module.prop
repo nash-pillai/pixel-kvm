@@ -1,6 +1,0 @@
-id=pixel_kvm_gadget
-name=Pixel KVM Composite USB Gadget
-version=v1.0.0
-versionCode=100
-author=honey-raccoon
-description=Enables ConfigFS Composite USB Boot Keyboard + Relative Mouse + RNDIS/NCM Ethernet gadget with NAT isolation for Pixel 4a/6a KVM.

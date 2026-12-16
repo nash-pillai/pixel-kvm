@@ -1,11 +1,17 @@
 package hid
 
 import (
+	"errors"
 	"fmt"
-	"os"
 	"sync"
+	"syscall"
 	"time"
 )
+
+// writeTimeout bounds each HID write. A report is only consumed when the USB
+// host polls the endpoint, so when the phone is unplugged (or the host is
+// asleep) reports are dropped instead of wedging the daemon.
+const writeTimeout = 250 * time.Millisecond
 
 // Writer abstracts writing raw 8-byte keyboard and 4-byte mouse HID reports
 // to /dev/hidg0 and /dev/hidg1 (or an in-memory mock sink for testing).
@@ -16,57 +22,89 @@ type Writer interface {
 	Close() error
 }
 
-// DeviceWriter writes directly to Linux USB ConfigFS HID character devices.
+// DeviceWriter writes to the Linux USB ConfigFS HID character devices.
+//
+// It opens the device for every single write and closes it right away, and
+// never sleeps with it open. This works around a kernel bug in f_hid (fixed
+// upstream in 6.2 by "usb: gadget: f_hid: fix f_hidg lifetime vs cdev", but
+// missing from the Pixel 6a's GKI 6.1 kernel): whenever the gadget re-binds
+// (Android's USB HAL does this when adbd restarts or USB modes change), f_hid
+// re-initialises its cdev and wait queue. Any /dev/hidgN file open at that
+// moment leaves a stale list entry, and the kernel panics later when that file
+// is closed (cd_forget) or removed from epoll. With no long-lived fd there is
+// nothing stale to trip over.
+//
+// It also bypasses *os.File, which would register the fd with Go's epoll
+// poller.
 type DeviceWriter struct {
-	mu    sync.Mutex
-	kbd   *os.File
-	mouse *os.File
+	mu        sync.Mutex
+	kbdPath   string
+	mousePath string
+	closed    bool
 }
 
-// OpenDevices opens /dev/hidg0 (keyboard) and /dev/hidg1 (mouse) for writing.
+// OpenDevices checks that /dev/hidg0 (keyboard) and /dev/hidg1 (mouse) are
+// writable and returns a writer for them.
 func OpenDevices(kbdPath, mousePath string) (*DeviceWriter, error) {
-	kbd, err := os.OpenFile(kbdPath, os.O_WRONLY, 0)
-	if err != nil {
-		return nil, fmt.Errorf("open keyboard HID device %s: %w", kbdPath, err)
+	for _, p := range []string{kbdPath, mousePath} {
+		fd, err := syscall.Open(p, syscall.O_WRONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			return nil, fmt.Errorf("open HID device %s: %w", p, err)
+		}
+		_ = syscall.Close(fd)
 	}
-	mouse, err := os.OpenFile(mousePath, os.O_WRONLY, 0)
-	if err != nil {
-		_ = kbd.Close()
-		return nil, fmt.Errorf("open mouse HID device %s: %w", mousePath, err)
-	}
-	return &DeviceWriter{kbd: kbd, mouse: mouse}, nil
+	return &DeviceWriter{kbdPath: kbdPath, mousePath: mousePath}, nil
 }
 
 func (d *DeviceWriter) WriteKeyboard(report KeyboardReport) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.kbd == nil {
+	if d.closed {
 		return fmt.Errorf("keyboard device closed")
 	}
-	n, err := d.kbd.Write(report[:])
-	if err != nil {
-		return err
-	}
-	if n != len(report) {
-		return fmt.Errorf("short keyboard HID write: %d/%d", n, len(report))
-	}
-	return nil
+	return writeReport(d.kbdPath, report[:])
 }
 
 func (d *DeviceWriter) WriteMouse(report MouseReport) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.mouse == nil {
+	if d.closed {
 		return fmt.Errorf("mouse device closed")
 	}
-	n, err := d.mouse.Write(report[:])
+	return writeReport(d.mousePath, report[:])
+}
+
+// ErrHostNotListening is returned when the USB host did not accept a report in time.
+var ErrHostNotListening = errors.New("USB host is not reading HID reports (unplugged or asleep?)")
+
+// writeReport writes one report, retrying while the endpoint is busy. The fd is
+// closed between attempts so it is never held open while sleeping.
+func writeReport(path string, b []byte) error {
+	deadline := time.Now().Add(writeTimeout)
+	for {
+		n, err := writeOnce(path, b)
+		switch {
+		case err == nil && n == len(b):
+			return nil
+		case err == nil:
+			return fmt.Errorf("short HID write to %s: %d/%d", path, n, len(b))
+		case err != syscall.EAGAIN && err != syscall.EINTR:
+			return fmt.Errorf("HID write to %s: %w", path, err)
+		}
+		if time.Now().After(deadline) {
+			return ErrHostNotListening
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+func writeOnce(path string, b []byte) (int, error) {
+	fd, err := syscall.Open(path, syscall.O_WRONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if n != len(report) {
-		return fmt.Errorf("short mouse HID write: %d/%d", n, len(report))
-	}
-	return nil
+	defer syscall.Close(fd)
+	return syscall.Write(fd, b)
 }
 
 func (d *DeviceWriter) ReleaseAll() error {
@@ -81,21 +119,9 @@ func (d *DeviceWriter) ReleaseAll() error {
 func (d *DeviceWriter) Close() error {
 	_ = d.ReleaseAll()
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	var firstErr error
-	if d.kbd != nil {
-		if err := d.kbd.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-		d.kbd = nil
-	}
-	if d.mouse != nil {
-		if err := d.mouse.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-		d.mouse = nil
-	}
-	return firstErr
+	d.closed = true
+	d.mu.Unlock()
+	return nil
 }
 
 // ReportLogEntry records a single HID report written to MockWriter.
