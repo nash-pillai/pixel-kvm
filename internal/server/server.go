@@ -15,6 +15,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/honey-raccoon/pixel-kvm/internal/bridge"
+	"github.com/honey-raccoon/pixel-kvm/internal/drive"
 	"github.com/honey-raccoon/pixel-kvm/internal/hid"
 	"github.com/honey-raccoon/pixel-kvm/web"
 )
@@ -24,6 +25,7 @@ type Options struct {
 	HID         hid.Writer
 	MockHID     *hid.MockWriter // non-nil in dev mode; enables /api/debug/hid-log
 	Bridge      *bridge.Bridge
+	Drive       *drive.Drive // nil disables the virtual drive
 	IdleRelease time.Duration
 
 	// Authorize returns the caller's identity, or an error to reject with 403.
@@ -50,6 +52,10 @@ func Handler(o Options) http.Handler {
 			}
 		}
 		st["camera"] = o.Bridge.Ping(r.Context())
+		if o.Drive != nil {
+			ds := o.Drive.State()
+			st["drive"] = map[string]any{"inserted": ds.Inserted, "mode": ds.Mode}
+		}
 		writeJSON(w, st)
 	})
 	mux.HandleFunc("GET /stream.mjpg", func(w http.ResponseWriter, r *http.Request) { o.Bridge.Proxy(w, r, "/stream") })
@@ -57,6 +63,9 @@ func Handler(o Options) http.Handler {
 	mux.HandleFunc("GET /api/camera", func(w http.ResponseWriter, r *http.Request) { o.Bridge.Proxy(w, r, "/controls") })
 	mux.HandleFunc("POST /api/camera", func(w http.ResponseWriter, r *http.Request) { o.Bridge.Proxy(w, r, "/controls") })
 	mux.HandleFunc("GET /ws/hid", func(w http.ResponseWriter, r *http.Request) { serveHID(w, r, o) })
+	if o.Drive != nil {
+		driveRoutes(mux, o.Drive)
+	}
 	if o.MockHID != nil {
 		mux.HandleFunc("GET /api/debug/hid-log", func(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, map[string]any{"entries": o.MockHID.Entries()})

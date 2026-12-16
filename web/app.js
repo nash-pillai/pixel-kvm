@@ -22,6 +22,9 @@ async function refreshStatus() {
     pill($("st-cam"), s.camera, s.camera ? "Camera: on" : "Camera: off");
     $("st-user").textContent = s.user ? `${s.user} @ ${s.hostname}` : "";
     showSystem(s.system || {});
+    const dr = $("st-drive");
+    dr.hidden = !s.drive?.inserted;
+    if (s.drive?.inserted) pill(dr, true, `Drive: ${s.drive.inserted}`);
   } catch {
     pill($("st-usb"), false, "USB: ?");
   }
@@ -321,4 +324,107 @@ $("m-speed").oninput = (e) => {
   speed = Number(e.target.value);
   localStorage.mouseSpeed = speed;
   $("m-speed-v").textContent = speed.toFixed(1) + "×";
+};
+
+// ---------- virtual drive ----------
+const mb = (b) => (b >= 1e9 ? (b / 1e9).toFixed(1) + " GB" : Math.max(1, Math.round(b / 1e6)) + " MB");
+let drivePoll = null;
+
+function el(tag, props = {}, ...children) {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...children);
+  return e;
+}
+
+$("drive-btn").onclick = () => {
+  $("drive").hidden = !$("drive").hidden;
+  clearInterval(drivePoll);
+  if (!$("drive").hidden) {
+    loadDrive();
+    drivePoll = setInterval(loadDrive, 2000); // download progress
+  }
+};
+
+async function loadDrive() {
+  try {
+    showDrive(await (await fetch("/api/drive")).json());
+  } catch {
+    flash("Virtual drive unavailable");
+  }
+}
+
+async function driveAction(action, params = {}) {
+  const r = await fetch(`/api/drive/${action}?` + new URLSearchParams(params), { method: "POST" });
+  if (r.ok) showDrive(await r.json());
+  else flash(await r.text());
+}
+
+function showDrive(d) {
+  const modeName = { cdrom: "CD-ROM", disk: "USB disk" };
+  $("d-inserted").textContent = d.inserted ? `${d.inserted} (${modeName[d.mode] || d.mode})` : "empty";
+  $("d-eject").hidden = !d.inserted;
+  $("d-free").textContent = `${mb(d.freeBytes)} free on the phone`;
+
+  const rows = d.images.map((img) => {
+    const inserted = img.name === d.inserted;
+    const insert = (mode) =>
+      el("button", { textContent: `Insert as ${modeName[mode]}`, onclick: () => driveAction("insert", { name: img.name, mode }) });
+    return el("tr", { className: inserted ? "inserted" : "" },
+      el("td", { textContent: img.name }),
+      el("td", { className: "size", textContent: mb(img.size) }),
+      el("td", {}, insert("cdrom"), " ", insert("disk"), " ",
+        el("button", {
+          textContent: "Delete",
+          disabled: inserted,
+          onclick: () => confirm(`Delete ${img.name} from the phone?`) && driveAction("delete", { name: img.name }),
+        })));
+  });
+  if (!rows.length) rows.push(el("tr", {}, el("td", { className: "muted", textContent: "No images yet. Download or upload an ISO below." })));
+  $("d-images").replaceChildren(...rows);
+
+  $("d-progress").replaceChildren(...d.downloads.map((dl) => {
+    const bar = el("progress", { max: dl.total > 0 ? dl.total : 1, value: dl.total > 0 ? dl.done : 0 });
+    if (dl.total <= 0 && !dl.error) bar.removeAttribute("value"); // indeterminate
+    const text = dl.error ? `failed: ${dl.error}` : dl.total > 0 ? `${mb(dl.done)} / ${mb(dl.total)}` : mb(dl.done);
+    return el("div", { className: "progress" },
+      el("span", { textContent: `Downloading ${dl.name}` }), bar, el("span", { className: "muted", textContent: text }),
+      el("button", { textContent: dl.error ? "Dismiss" : "Cancel", onclick: () => driveAction("cancel", { name: dl.name }) }));
+  }));
+}
+
+$("d-eject").onclick = () => driveAction("eject");
+$("d-download").onclick = () => {
+  const url = $("d-url").value.trim();
+  if (!url) return flash("Paste an ISO URL first");
+  driveAction("download", { url }).then(() => ($("d-url").value = ""));
+};
+$("d-url").onkeydown = (e) => e.key === "Enter" && $("d-download").click();
+
+// Upload with XHR: fetch() can't report upload progress.
+$("d-upload").onchange = (e) => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  const bar = el("progress", { max: file.size, value: 0 });
+  const label = el("span", { className: "muted" });
+  const row = el("div", { className: "progress" }, el("span", { textContent: `Uploading ${file.name}` }), bar, label);
+  const xhr = new XMLHttpRequest();
+  row.append(el("button", { textContent: "Cancel", onclick: () => xhr.abort() }));
+  $("d-progress").prepend(row);
+  clearInterval(drivePoll); // polling would redraw the progress area
+  const done = (msg) => {
+    if (msg) flash(msg);
+    row.remove();
+    loadDrive();
+    if (!$("drive").hidden) drivePoll = setInterval(loadDrive, 2000);
+  };
+  xhr.upload.onprogress = (ev) => {
+    bar.value = ev.loaded;
+    label.textContent = `${mb(ev.loaded)} / ${mb(file.size)}`;
+  };
+  xhr.onload = () => done(xhr.status === 200 ? `Uploaded ${file.name}` : xhr.responseText);
+  xhr.onerror = () => done("Upload failed");
+  xhr.onabort = () => done("Upload cancelled");
+  xhr.open("POST", "/api/drive/upload?" + new URLSearchParams({ name: file.name }));
+  xhr.send(file);
 };

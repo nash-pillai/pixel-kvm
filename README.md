@@ -15,9 +15,9 @@ Browser (any tailnet device) ──Tailscale──▶ Pixel ──USB-C──▶
 
 Three pieces, packaged as one Magisk module:
 
-- **`pixel-kvm` (Go, runs as root).** It adds a boot-protocol keyboard and a
-  relative mouse to the USB gadget Android already manages
-  (`/config/usb_gadget/g1`), next to `adb`, so ADB keeps working. It also joins
+- **`pixel-kvm` (Go, runs as root).** It adds a boot-protocol keyboard, a
+  relative mouse and a virtual USB drive to the USB gadget Android already
+  manages (`/config/usb_gadget/g1`), next to `adb`, so ADB keeps working. It also joins
   your tailnet as its own machine, `pixel-kvm`, using
   [`tsnet`](https://tailscale.com/kb/1244/tsnet), so you don't need the
   Tailscale app or a VPN slot, and it comes up after a reboot before anyone
@@ -78,6 +78,24 @@ device on your tailnet.
 - On touch devices the video acts as a trackpad: drag to move, tap to click,
   two-finger tap to right-click.
 
+### Virtual drive
+
+The target also sees two empty removable drives from the phone: a CD-ROM
+drive and a USB disk. **Drive ▾** inserts a disk image stored on the phone
+into one of them, so the target can boot from it:
+
+1. Add an image. Paste an ISO URL and click **Download to phone** (the phone
+   downloads it over its own connection, which is the fastest option), use
+   **Upload from this computer…**, or run `make image FILE=distro.iso`.
+2. Click **Insert as CD-ROM** (right for most Linux ISOs) or **Insert as USB
+   disk** (raw `.img` files, or ISOs that won't boot as a CD).
+3. Reboot the target and pick the USB drive in its boot menu (often F12).
+
+Images live in `/data/adb/pixel-kvm/images` and are always read-only to the
+target. Inserting ejects whatever was in the other drive, and switching
+images or modes doesn't reconnect USB. Over a USB 2.0 cable the target reads
+at about 25 MB/s; a USB 3 cable is faster.
+
 ## Building and installing
 
 Everything builds with plain tools from `shell.nix`: Go, a JDK and the Android
@@ -90,6 +108,7 @@ make dev        # whole stack locally with mock HID + camera: http://127.0.0.1:8
 make install    # build the module, install it with Magisk, and reboot the phone
 make login-url  # first boot only: open this URL to add the phone to your tailnet
 make deploy     # later updates: swap the binary, app and service script in place, no reboot
+make image FILE=distro.iso  # copy a disk image to the phone for the virtual drive
 make logs
 ```
 
@@ -133,5 +152,11 @@ login link, set `TS_AUTHKEY` in the daemon's environment.
   enabled, and does that before it touches HID. Plugging and unplugging the
   cable is safe. A USB mode change at the exact moment of a write is the
   remaining risk.
+- The kernel reads virtual-drive images from its own `file-storage` thread
+  (SELinux domain `kernel`), which stock policy doesn't allow for files in
+  `/data/adb`. The daemon adds `allow kernel adb_data_file file { read open
+  getattr }` with `magiskpolicy --live` at startup, and relabels an image as
+  `adb_data_file` when it's inserted, in case it was copied in some other
+  way. Without the rule, the target sees the drive but every read fails.
 - To uninstall, remove the module in Magisk and reboot. That also uninstalls the
   camera app and deletes the Tailscale state.

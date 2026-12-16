@@ -67,3 +67,16 @@ textarea { width: 100%; font-family: ui-monospace, monospace; }
 }
 #paused[hidden] { display: none; }
 #paused p { margin: 0; color: var(--muted); }
+
+/* virtual drive panel */
+#drive { flex-direction: column; align-items: stretch; }
+.drive-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+#d-images { border-collapse: collapse; }
+#d-images td { padding: 3px 10px 3px 0; }
+#d-images td.size { color: var(--muted); text-align: right; }
+#d-images tr.inserted td:first-child { color: var(--ok); font-weight: 600; }
+.file-btn { cursor: pointer; padding: 4px 10px; border: 1px solid var(--line); border-radius: 6px; background: #242a33; }
+.file-btn:hover { border-color: var(--muted); }
+.progress { display: flex; align-items: center; gap: 8px; }
+.progress progress { width: 240px; }
+.small { font-size: 12px; margin: 0; }

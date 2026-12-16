@@ -1,5 +1,5 @@
 # Run targets inside `nix-shell` (provides Go, JDK, Android SDK, adb, zip).
-.PHONY: build dev test android apk module install deploy login-url logs clean
+.PHONY: build dev test android apk module install deploy image login-url logs clean
 
 MODULE := bin/pixel-kvm-magisk.zip
 # Override to use a different adb binary or environment, e.g. make deploy ADB=/path/to/adb
@@ -41,6 +41,12 @@ deploy: module
 	$(ADB) push bin/module/pixel-kvm bin/module/bridge.apk bin/module/service.sh /data/local/tmp/
 	-$(ADB) shell su -c "'mv /data/local/tmp/pixel-kvm /data/local/tmp/bridge.apk /data/local/tmp/service.sh $(MODDIR)/ && chmod 755 $(MODDIR)/pixel-kvm $(MODDIR)/service.sh && sync && pkill -x pixel-kvm; true'"
 	@echo "daemon restarts within 5s and updates the camera app if it changed (service.sh changes apply on reboot)"
+
+# Copy a disk image to the phone for the virtual drive: make image FILE=distro.iso
+image:
+	@test -n "$(FILE)" || { echo "usage: make image FILE=path/to/image.iso"; exit 1; }
+	$(ADB) push "$(FILE)" "/data/local/tmp/$(notdir $(FILE))"
+	$(ADB) shell su -c "'F=/data/adb/pixel-kvm/images/$(notdir $(FILE)); mv \"/data/local/tmp/$(notdir $(FILE))\" \"\$$F\" && chown root:root \"\$$F\" && chmod 600 \"\$$F\" && chcon u:object_r:adb_data_file:s0 \"\$$F\"'"
 
 login-url:
 	@$(ADB) shell su -c "'cat /data/adb/pixel-kvm/login-url 2>/dev/null || echo already logged in'"

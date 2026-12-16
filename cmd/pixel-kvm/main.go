@@ -27,6 +27,7 @@ import (
 	"tailscale.com/tsnet"
 
 	"github.com/honey-raccoon/pixel-kvm/internal/bridge"
+	"github.com/honey-raccoon/pixel-kvm/internal/drive"
 	"github.com/honey-raccoon/pixel-kvm/internal/hid"
 	"github.com/honey-raccoon/pixel-kvm/internal/server"
 	"github.com/honey-raccoon/pixel-kvm/internal/sysinfo"
@@ -128,9 +129,19 @@ func main() {
 	}
 	br := bridge.New(*bridgeURL, bridge.AndroidStarter(*bridgeAPK, *stateDir))
 	health := sysinfo.New()
+	if err := drive.AllowKernelRead(); err != nil {
+		log.Printf("[drive] %v; the target will get read errors from the virtual drive", err)
+	}
+	cdLUN, diskLUN := g.StorageLUNs()
+	drv, err := drive.New(cdLUN, diskLUN, filepath.Join(*stateDir, "images"))
+	if err != nil {
+		log.Printf("[drive] disabled: %v", err)
+		drv = nil
+	}
 	h := server.Handler(server.Options{
 		HID:         w,
 		Bridge:      br,
+		Drive:       drv,
 		IdleRelease: *idle,
 		Authorize:   func(r *http.Request) (string, error) { return authz(r.Context(), r.RemoteAddr) },
 		AllowHost: func(host string) bool {
@@ -193,7 +204,7 @@ func keepGadget(ctx context.Context, g hid.Gadget) {
 			return
 		case <-t.C:
 			if !g.Linked() {
-				log.Printf("HID functions were unlinked; re-adding")
+				log.Printf("KVM USB functions were unlinked; re-adding")
 				if _, _, err := g.Ensure(); err != nil {
 					log.Printf("USB gadget: %v", err)
 				}
@@ -218,8 +229,21 @@ func runDev(ctx context.Context, addr string, idle time.Duration) {
 	br := bridge.New("http://"+mockLn.Addr().String(), nil)
 	go http.Serve(mockLn, bridge.NewMock(br.Key))
 	health := &sysinfo.Sampler{DataPath: "/"}
+	tmp, err := os.MkdirTemp("", "pixel-kvm-dev")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer os.RemoveAll(tmp)
+	cdLUN, diskLUN, err := drive.MockLUNs(tmp)
+	if err != nil {
+		log.Fatal(err)
+	}
+	drv, err := drive.New(cdLUN, diskLUN, filepath.Join(tmp, "images"))
+	if err != nil {
+		log.Fatal(err)
+	}
 	h := server.Handler(server.Options{
-		HID: mock, MockHID: mock, Bridge: br, IdleRelease: idle,
+		HID: mock, MockHID: mock, Bridge: br, Drive: drv, IdleRelease: idle,
 		AllowHost: func(host string) bool { return host == "localhost" || net.ParseIP(host) != nil },
 		Status: func() map[string]any {
 			return map[string]any{"hostname": "dev", "usbHost": "mock", "hid": true, "system": health.Read()}
