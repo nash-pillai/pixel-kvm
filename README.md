@@ -110,6 +110,9 @@ login link, set `TS_AUTHKEY` in the daemon's environment.
 
 ## Notes
 
+- The module limits charging to 80% (it resumes below 75%) through the Pixel
+  charger's `charge_stop_level`/`charge_start_level`, because the phone stays
+  plugged in all the time. Uninstalling the module restores the default.
 - The daemon holds a wakelock so the KVM stays reachable with the screen off.
   Expect the phone to drain its battery if the target's USB port can't supply
   enough power.

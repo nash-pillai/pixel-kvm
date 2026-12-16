@@ -18,6 +18,15 @@ mkdir -p $STATE/run
 
 until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 2; done
 
+# The phone sits on USB power around the clock; holding the battery at 100%
+# ages it fast (and old Pixel 6a batteries are prone to swelling). Stop
+# charging at 80% and resume below 75%. These Pixel charger nodes reset on boot.
+CHARGER=/sys/devices/platform/google,charger
+if [ -w $CHARGER/charge_stop_level ]; then
+  echo 80 > $CHARGER/charge_stop_level
+  echo 75 > $CHARGER/charge_start_level
+fi
+
 log() { echo "$(date -u '+%Y/%m/%d %H:%M:%S') [service] $*" >> $LOG; }
 
 fails=0
