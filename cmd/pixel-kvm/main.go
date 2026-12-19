@@ -26,11 +26,11 @@ import (
 	"tailscale.com/client/local"
 	"tailscale.com/tsnet"
 
-	"github.com/honey-raccoon/pixel-kvm/internal/bridge"
-	"github.com/honey-raccoon/pixel-kvm/internal/drive"
-	"github.com/honey-raccoon/pixel-kvm/internal/hid"
-	"github.com/honey-raccoon/pixel-kvm/internal/server"
-	"github.com/honey-raccoon/pixel-kvm/internal/sysinfo"
+	"github.com/nash-pillai/pixel-kvm/internal/bridge"
+	"github.com/nash-pillai/pixel-kvm/internal/drive"
+	"github.com/nash-pillai/pixel-kvm/internal/hid"
+	"github.com/nash-pillai/pixel-kvm/internal/server"
+	"github.com/nash-pillai/pixel-kvm/internal/sysinfo"
 )
 
 func main() {

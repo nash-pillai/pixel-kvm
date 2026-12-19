@@ -14,8 +14,8 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"github.com/honey-raccoon/pixel-kvm/internal/bridge"
-	"github.com/honey-raccoon/pixel-kvm/internal/hid"
+	"github.com/nash-pillai/pixel-kvm/internal/bridge"
+	"github.com/nash-pillai/pixel-kvm/internal/hid"
 )
 
 func newTestServer(t *testing.T, o Options) (*httptest.Server, *hid.MockWriter) {

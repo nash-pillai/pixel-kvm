@@ -1,4 +1,4 @@
-module github.com/honey-raccoon/pixel-kvm
+module github.com/nash-pillai/pixel-kvm
 
 go 1.27.4
 

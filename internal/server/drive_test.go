@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/honey-raccoon/pixel-kvm/internal/drive"
+	"github.com/nash-pillai/pixel-kvm/internal/drive"
 )
 
 func TestDriveAPI(t *testing.T) {

@@ -14,10 +14,10 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"github.com/honey-raccoon/pixel-kvm/internal/bridge"
-	"github.com/honey-raccoon/pixel-kvm/internal/drive"
-	"github.com/honey-raccoon/pixel-kvm/internal/hid"
-	"github.com/honey-raccoon/pixel-kvm/web"
+	"github.com/nash-pillai/pixel-kvm/internal/bridge"
+	"github.com/nash-pillai/pixel-kvm/internal/drive"
+	"github.com/nash-pillai/pixel-kvm/internal/hid"
+	"github.com/nash-pillai/pixel-kvm/web"
 )
 
 // Options configures the server.
