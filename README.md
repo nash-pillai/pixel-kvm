@@ -167,3 +167,7 @@ login link, set `TS_AUTHKEY` in the daemon's environment.
   way. Without the rule, the target sees the drive but every read fails.
 - To uninstall, remove the module in Magisk and reboot. That also uninstalls the
   camera app and deletes the Tailscale state.
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).
