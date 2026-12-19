@@ -7,6 +7,8 @@ import android.app.Service;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.graphics.ImageFormat;
+import android.graphics.Rect;
+import android.graphics.YuvImage;
 import android.hardware.camera2.CameraCaptureSession;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraDevice;
@@ -30,6 +32,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -41,7 +44,9 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -52,8 +57,13 @@ import java.util.concurrent.Executors;
  * seconds after the last one leaves. Every request must carry ?key= matching the
  * key the daemon passed in the start intent.
  *
- * Endpoints: GET /stream (multipart MJPEG), GET /snapshot.jpg, GET|POST /controls
- * (POST takes size=WxH, fps, zoom, quality, focusLock=0|1, exposureLock=0|1).
+ * Endpoints: GET /frame?after=N (long-polls for the newest frame newer than N;
+ * X-Frame-Seq carries its number, 204 if none arrives within 5s), GET /stream
+ * (multipart MJPEG), GET /snapshot.jpg, GET|POST /controls (POST takes size=WxH,
+ * fps, zoom, quality, focusLock=0|1, exposureLock=0|1).
+ *
+ * The camera only encodes JPEG at 1080p and up, so smaller sizes are captured
+ * as YUV and compressed here.
  */
 public class BridgeService extends Service {
     private static final String TAG = "PixelKVMBridge";
@@ -68,6 +78,7 @@ public class BridgeService extends Service {
     private String cameraId;
     private CameraCharacteristics chars;
     private List<Size> sizes = new ArrayList<>();
+    private final Set<Size> jpegSizes = new HashSet<>(); // sizes the camera encodes itself
     private CameraDevice device;
     private CameraCaptureSession session;
     private ImageReader reader;
@@ -83,6 +94,7 @@ public class BridgeService extends Service {
     private final Object frameLock = new Object();
     private byte[] frame;
     private long frameSeq;
+    private long frameTime; // wall-clock ms when the frame arrived from the camera
 
     private int clients; // guarded by "this"
     private final Runnable closeIfIdle = () -> {
@@ -155,15 +167,26 @@ public class BridgeService extends Service {
             }
             if (cameraId == null) return;
             StreamConfigurationMap map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+            int minJpeg = Integer.MAX_VALUE;
             for (Size s : map.getOutputSizes(ImageFormat.JPEG)) {
-                float ar = (float) s.getWidth() / s.getHeight();
-                boolean common = Math.abs(ar - 16f / 9) < 0.02 || Math.abs(ar - 4f / 3) < 0.02;
-                if (common && s.getWidth() >= 640) sizes.add(s);
+                if (!usable(s)) continue;
+                sizes.add(s);
+                jpegSizes.add(s);
+                minJpeg = Math.min(minJpeg, s.getWidth() * s.getHeight());
+            }
+            for (Size s : map.getOutputSizes(ImageFormat.YUV_420_888)) {
+                if (usable(s) && s.getWidth() * s.getHeight() < minJpeg) sizes.add(s);
             }
             sizes.sort((a, b) -> b.getWidth() * b.getHeight() - a.getWidth() * a.getHeight());
         } catch (Exception e) {
             Log.e(TAG, "pickCamera", e);
         }
+    }
+
+    private static boolean usable(Size s) {
+        float ar = (float) s.getWidth() / s.getHeight();
+        boolean common = Math.abs(ar - 16f / 9) < 0.02 || Math.abs(ar - 4f / 3) < 0.02;
+        return common && s.getWidth() >= 640;
     }
 
     private synchronized void acquire() {
@@ -223,16 +246,28 @@ public class BridgeService extends Service {
         if (session != null) session.close();
         if (reader != null) reader.close();
         Size size = chooseSize();
-        reader = ImageReader.newInstance(size.getWidth(), size.getHeight(), ImageFormat.JPEG, 3);
+        boolean yuv = !jpegSizes.contains(size);
+        reader = ImageReader.newInstance(size.getWidth(), size.getHeight(),
+                yuv ? ImageFormat.YUV_420_888 : ImageFormat.JPEG, 3);
         reader.setOnImageAvailableListener(r -> {
             Image img = r.acquireLatestImage();
             if (img == null) return;
             try {
-                ByteBuffer buf = img.getPlanes()[0].getBuffer();
-                byte[] b = new byte[buf.remaining()];
-                buf.get(b);
+                byte[] b;
+                if (yuv) {
+                    int q;
+                    synchronized (this) {
+                        q = quality;
+                    }
+                    b = yuvToJpeg(img, q);
+                } else {
+                    ByteBuffer buf = img.getPlanes()[0].getBuffer();
+                    b = new byte[buf.remaining()];
+                    buf.get(b);
+                }
                 synchronized (frameLock) {
                     frame = b;
+                    frameTime = System.currentTimeMillis();
                     frameSeq++;
                     frameLock.notifyAll();
                 }
@@ -261,6 +296,40 @@ public class BridgeService extends Service {
         } catch (Exception e) {
             Log.e(TAG, "createCaptureSession", e);
         }
+    }
+
+    private byte[] nv21;
+
+    /** Compresses a YUV_420_888 image to JPEG via NV21. Runs on the camera thread. */
+    private byte[] yuvToJpeg(Image img, int q) {
+        int w = img.getWidth(), h = img.getHeight();
+        int ySize = w * h;
+        if (nv21 == null || nv21.length != ySize * 3 / 2) nv21 = new byte[ySize * 3 / 2];
+        Image.Plane[] p = img.getPlanes();
+        ByteBuffer y = p[0].getBuffer();
+        int yStride = p[0].getRowStride();
+        if (yStride == w) {
+            y.get(nv21, 0, ySize);
+        } else {
+            for (int row = 0; row < h; row++) {
+                y.position(row * yStride);
+                y.get(nv21, row * w, w);
+            }
+        }
+        ByteBuffer u = p[1].getBuffer(), v = p[2].getBuffer();
+        int cStride = p[1].getRowStride(), cPix = p[1].getPixelStride();
+        int o = ySize;
+        for (int row = 0; row < h / 2; row++) {
+            int base = row * cStride;
+            for (int col = 0; col < w / 2; col++) {
+                int i = base + col * cPix;
+                nv21[o++] = v.get(i);
+                nv21[o++] = u.get(i);
+            }
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream(ySize / 4);
+        new YuvImage(nv21, ImageFormat.NV21, w, h, null).compressToJpeg(new Rect(0, 0, w, h), q, out);
+        return out.toByteArray();
     }
 
     /** Applies controls to the repeating request. Runs on the camera thread. */
@@ -352,6 +421,9 @@ public class BridgeService extends Service {
                     if (parts[0].equals("POST")) applyControls(uri);
                     respond(out, 200, "application/json", controlsJson().getBytes(StandardCharsets.UTF_8));
                     break;
+                case "/frame":
+                    frame(out, uri);
+                    break;
                 case "/snapshot.jpg":
                     snapshot(out);
                     break;
@@ -442,6 +514,49 @@ public class BridgeService extends Service {
         }
     }
 
+    /**
+     * Returns the newest frame numbered above ?after=, waiting up to 5s for one.
+     * The page fetches one frame at a time, so a slow link gets fewer frames
+     * instead of a growing backlog of old ones.
+     */
+    private void frame(OutputStream out, Uri q) throws Exception {
+        long after;
+        try {
+            after = Long.parseLong(q.getQueryParameter("after"));
+        } catch (Exception e) {
+            after = 0;
+        }
+        acquire();
+        try {
+            byte[] f;
+            long seq, time;
+            long deadline = System.currentTimeMillis() + 5000;
+            synchronized (frameLock) {
+                // A seq from before this service restarted would never be reached.
+                after = Math.min(after, Math.max(frameSeq - 1, 0));
+                while (frameSeq <= after) {
+                    long left = deadline - System.currentTimeMillis();
+                    if (left <= 0) break;
+                    frameLock.wait(left);
+                }
+                f = frameSeq > after ? frame : null;
+                seq = frameSeq;
+                time = frameTime;
+            }
+            if (f == null) {
+                out.write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".getBytes());
+                out.flush();
+                return;
+            }
+            out.write(("HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: " + f.length
+                    + "\r\nX-Frame-Seq: " + seq + "\r\nX-Frame-Time: " + time + "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").getBytes());
+            out.write(f);
+            out.flush();
+        } finally {
+            release();
+        }
+    }
+
     private void stream(OutputStream out) throws Exception {
         acquire();
         try {
@@ -454,6 +569,7 @@ public class BridgeService extends Service {
                 long wait = next - System.currentTimeMillis();
                 if (wait > 0) Thread.sleep(wait);
                 byte[] f;
+                long time;
                 synchronized (frameLock) {
                     f = frameSeq > seq ? frame : null;
                     seq = frameSeq;
@@ -462,8 +578,10 @@ public class BridgeService extends Service {
                 if (f == null) continue; // camera (re)starting
                 synchronized (frameLock) {
                     seq = frameSeq;
+                    time = frameTime;
                 }
-                out.write(("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " + f.length + "\r\n\r\n").getBytes());
+                out.write(("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " + f.length
+                        + "\r\nX-Frame-Time: " + time + "\r\n\r\n").getBytes());
                 out.write(f);
                 out.write("\r\n".getBytes());
                 out.flush();

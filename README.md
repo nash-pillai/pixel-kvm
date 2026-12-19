@@ -25,7 +25,7 @@ Three pieces, packaged as one Magisk module:
   only (HTTP on :80, HTTPS with a Let's Encrypt cert on :443). Nothing listens
   on Wi-Fi, mobile data or USB.
 - **Camera bridge app (`android-camera-bridge/`, ~500 lines of Java, no
-  dependencies).** A foreground service that streams the rear camera as MJPEG on
+  dependencies).** A foreground service that serves rear-camera JPEG frames on
   `127.0.0.1:18080`, guarded by a random key the daemon passes in when it starts
   the app. The camera only runs while someone is watching. It is
   `directBootAware`, so it works after a reboot before the phone has been
@@ -67,7 +67,7 @@ device on your tailnet.
 - Toolbar buttons send Ctrl+Alt+Del, Esc, Tab, Win and F1–F12.
 - **Type text…** types an ASCII string as keystrokes, e.g. a password from your
   password manager.
-- **Camera ▾** sets resolution (up to 4032×3024), FPS, JPEG quality, lens
+- **Camera ▾** sets resolution (640×360 up to 4032×3024), FPS, JPEG quality, lens
   (wide or ultrawide), zoom (0.6×–7× on a Pixel 6a; below 1× is the ultrawide),
   focus lock and exposure lock. ⟳ rotates the video, ⛶ goes fullscreen.
 - Video only streams while someone is watching. It stops when the tab has been
@@ -75,6 +75,11 @@ device on your tailnet.
   after 20 minutes without keyboard or mouse input, even in the foreground;
   click **Start video** to resume. The camera turns off 10 s after the last
   viewer leaves.
+- The page fetches one frame at a time and asks for the next only once the
+  last one has arrived, so on a slow link you get fewer frames, never old ones,
+  and video never queues up in front of keystrokes. The **Video** pill shows
+  the frame rate you are actually getting and how long each frame takes to
+  arrive. That time includes one network round trip.
 - On touch devices the video acts as a trackpad: drag to move, tap to click,
   two-finger tap to right-click.
 
@@ -139,8 +144,10 @@ login link, set `TS_AUTHKEY` in the daemon's environment.
 - The daemon holds a wakelock so the KVM stays reachable with the screen off.
   Expect the phone to drain its battery if the target's USB port can't supply
   enough power.
-- A 1080p frame is roughly 80–250 KB, so 10 fps is about 1–2.5 MB/s. Lower the
-  JPEG quality or resolution on slow links.
+- A 1080p frame is roughly 80–250 KB, so 10 fps is about 1–2.5 MB/s. A 720p
+  frame is about 75 KB and 640×360 about 12 KB. Lower the resolution or JPEG
+  quality on slow links. The camera only encodes JPEG itself at 1080p and up;
+  smaller sizes are captured uncompressed and compressed by the bridge app.
 - The mouse is relative, so the target's pointer acceleration applies. Turn the
   mouse speed down in the camera panel if it overshoots.
 - **Kernel bug:** the Pixel 6a's GKI 6.1 kernel lacks the upstream fix

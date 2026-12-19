@@ -78,16 +78,54 @@ let hiddenTimer = null;
 let idlePaused = false;
 let lastActivity = Date.now();
 
+// Frames are fetched one at a time: the next request goes out only after the
+// previous frame arrived. A slow link then gets fewer frames instead of a
+// queue of stale ones, and the video doesn't crowd out keyboard input.
+let videoAbort = null; // AbortController of the running frame loop
+let frameURL = null;
+
 function startVideo() {
-  video.src = "/stream.mjpg?t=" + Date.now();
+  if (videoAbort) return;
+  videoAbort = new AbortController();
+  frameLoop(videoAbort.signal);
 }
 function stopVideo() {
-  video.removeAttribute("src"); // aborts the MJPEG request
+  if (videoAbort) videoAbort.abort();
+  videoAbort = null;
+  $("st-video").hidden = true;
 }
-video.addEventListener("error", () => {
-  // Retry, unless the stream was stopped in the meantime.
-  if (video.getAttribute("src")) setTimeout(() => video.getAttribute("src") && startVideo(), 2000);
-});
+const videoOn = () => videoAbort !== null;
+
+async function frameLoop(signal) {
+  let seq = 0;
+  const times = []; // arrival times, for the fps readout
+  let rtt = 0;
+  while (!signal.aborted) {
+    const t0 = performance.now();
+    try {
+      const r = await fetch(`/frame.jpg?after=${seq}`, { cache: "no-store", signal });
+      if (r.status === 204) continue; // no new frame yet (camera starting)
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      seq = Number(r.headers.get("X-Frame-Seq")) || 0;
+      const url = URL.createObjectURL(await r.blob());
+      video.src = url;
+      await video.decode().catch(() => {});
+      if (frameURL) URL.revokeObjectURL(frameURL);
+      frameURL = url;
+      const now = performance.now();
+      rtt = rtt ? rtt * 0.8 + (now - t0) * 0.2 : now - t0;
+      times.push(now);
+      while (times.length && now - times[0] > 2000) times.shift();
+      const fps = times.length > 1 ? ((times.length - 1) * 1000) / (now - times[0]) : 0;
+      const p = $("st-video");
+      p.hidden = false;
+      pill(p, rtt < 400 ? null : false, `Video ${fps.toFixed(fps < 10 ? 1 : 0)} fps · ${Math.round(rtt)} ms`);
+    } catch (e) {
+      if (signal.aborted) break;
+      await new Promise((res) => setTimeout(res, 2000)); // bridge restarting, network blip
+    }
+  }
+}
 
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
@@ -95,7 +133,7 @@ document.addEventListener("visibilitychange", () => {
     return;
   }
   clearTimeout(hiddenTimer);
-  if (!idlePaused && !video.getAttribute("src")) startVideo();
+  if (!idlePaused && !videoOn()) startVideo();
 });
 
 for (const ev of ["keydown", "mousedown", "mousemove", "wheel", "touchstart"]) {

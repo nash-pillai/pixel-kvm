@@ -2,10 +2,12 @@ package server
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -139,5 +141,29 @@ func TestCameraProxy(t *testing.T) {
 	resp.Body.Close()
 	if !strings.Contains(string(b), `"fps":5`) {
 		t.Fatalf("controls not applied: %s", b)
+	}
+}
+
+func TestFrameLongPoll(t *testing.T) {
+	s, _ := newTestServer(t, Options{})
+	get := func(after int64) int64 {
+		resp, err := http.Get(fmt.Sprintf("%s/frame.jpg?after=%d", s.URL, after))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 200 || len(b) < 100 || b[0] != 0xFF || b[1] != 0xD8 {
+			t.Fatalf("frame: status %d, %d bytes", resp.StatusCode, len(b))
+		}
+		seq, err := strconv.ParseInt(resp.Header.Get("X-Frame-Seq"), 10, 64)
+		if err != nil {
+			t.Fatalf("X-Frame-Seq %q: %v", resp.Header.Get("X-Frame-Seq"), err)
+		}
+		return seq
+	}
+	first := get(0)
+	if next := get(first); next <= first {
+		t.Fatalf("after=%d returned seq %d; want a newer frame", first, next)
 	}
 }

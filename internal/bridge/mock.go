@@ -80,6 +80,25 @@ func (m *Mock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/snapshot.jpg":
 		w.Header().Set("Content-Type", "image/jpeg")
 		_, _ = w.Write(m.frame(0))
+	case "/frame":
+		// Frames are numbered by time at the current fps; wait for the next one.
+		m.mu.Lock()
+		fps := max(m.c.FPS, 1)
+		m.mu.Unlock()
+		period := time.Second / time.Duration(fps)
+		after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
+		seq := time.Now().UnixNano() / int64(period)
+		if seq <= after {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(time.Duration((after+1)*int64(period) - time.Now().UnixNano())):
+			}
+			seq = after + 1
+		}
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.Header().Set("X-Frame-Seq", strconv.FormatInt(seq, 10))
+		_, _ = w.Write(m.frame(int(seq)))
 	case "/stream":
 		w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary=frame")
 		for n := 0; ; n++ {

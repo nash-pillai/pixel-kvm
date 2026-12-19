@@ -58,6 +58,7 @@ func Handler(o Options) http.Handler {
 		}
 		writeJSON(w, st)
 	})
+	mux.HandleFunc("GET /frame.jpg", func(w http.ResponseWriter, r *http.Request) { o.Bridge.Proxy(w, r, "/frame") })
 	mux.HandleFunc("GET /stream.mjpg", func(w http.ResponseWriter, r *http.Request) { o.Bridge.Proxy(w, r, "/stream") })
 	mux.HandleFunc("GET /snapshot.jpg", func(w http.ResponseWriter, r *http.Request) { o.Bridge.Proxy(w, r, "/snapshot.jpg") })
 	mux.HandleFunc("GET /api/camera", func(w http.ResponseWriter, r *http.Request) { o.Bridge.Proxy(w, r, "/controls") })

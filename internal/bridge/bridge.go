@@ -152,8 +152,8 @@ func (b *Bridge) do(ctx context.Context, method, path string, q url.Values) (*ht
 	return b.client.Do(req)
 }
 
-// Proxy forwards a request to the bridge (path is one of /stream, /snapshot.jpg,
-// /controls) and streams the response back. Query parameters are passed through.
+// Proxy forwards a request to the bridge (path is one of /frame, /stream,
+// /snapshot.jpg, /controls) and streams the response back. Query parameters are passed through.
 func (b *Bridge) Proxy(w http.ResponseWriter, r *http.Request, path string) {
 	if err := b.ensure(r.Context()); err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
@@ -167,7 +167,7 @@ func (b *Bridge) Proxy(w http.ResponseWriter, r *http.Request, path string) {
 		return
 	}
 	defer resp.Body.Close()
-	for _, h := range []string{"Content-Type", "Content-Length"} {
+	for _, h := range []string{"Content-Type", "Content-Length", "X-Frame-Seq", "X-Frame-Time"} {
 		if v := resp.Header.Get(h); v != "" {
 			w.Header().Set(h, v)
 		}
