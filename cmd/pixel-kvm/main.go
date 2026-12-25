@@ -40,6 +40,7 @@ func main() {
 		hostname  = flag.String("hostname", "pixel-kvm", "Tailscale machine name")
 		allow     = flag.String("allow", "", "Comma-separated extra Tailscale logins allowed to connect (the node's owner is always allowed); '*' allows the whole tailnet")
 		gadgetDir = flag.String("gadget", "/config/usb_gadget/g1", "configfs USB gadget to add HID functions to")
+		noMTP     = flag.Bool("no-mtp", false, "Remove Android's file-transfer (MTP/PTP) function from USB; needed on phones whose kernel breaks it, like the LG V35")
 		bridgeURL = flag.String("bridge-url", "http://127.0.0.1:18080", "Camera bridge app address")
 		bridgeAPK = flag.String("bridge-apk", "", "Camera bridge APK to install/update automatically (the module passes its copy)")
 		adbPort   = flag.Int("adb-port", 5555, "Expose adb on this tailnet port (0 disables); same access rules as the web UI")
@@ -56,12 +57,15 @@ func main() {
 		return
 	}
 
-	// Android 14+ keeps CA certs in the conscrypt APEX, where Go doesn't look;
-	// without them the Let's Encrypt cert for :443 can't be fetched.
+	// Go's Linux build doesn't look where Android keeps CA certs (Android 14+
+	// moved them to the conscrypt APEX); without them the Let's Encrypt cert for
+	// :443 can't be fetched.
 	if os.Getenv("SSL_CERT_DIR") == "" {
+		dirs := "/system/etc/security/cacerts"
 		if _, err := os.Stat("/apex/com.android.conscrypt/cacerts"); err == nil {
-			os.Setenv("SSL_CERT_DIR", "/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts")
+			dirs = "/apex/com.android.conscrypt/cacerts:" + dirs
 		}
+		os.Setenv("SSL_CERT_DIR", dirs)
 	}
 	// Android has no /etc/resolv.conf; give Go's resolver a real DNS server.
 	if _, err := os.Stat("/etc/resolv.conf"); err != nil {
@@ -70,7 +74,16 @@ func main() {
 			return d.DialContext(ctx, network, "1.1.1.1:53")
 		}}
 	}
+	// Tailscale panics if it finds nowhere to keep its log state, which happens
+	// on phones where / is read-only and TMPDIR is unset (seen on Android 9).
+	if os.Getenv("TS_LOGS_DIR") == "" {
+		dir := filepath.Join(*stateDir, "tailscale")
+		if err := os.MkdirAll(dir, 0o700); err == nil {
+			os.Setenv("TS_LOGS_DIR", dir)
+		}
+	}
 	holdWakelock()
+	go sysinfo.LimitCharge(ctx)
 
 	// Before touching HID: enabling adb over TCP may re-bind the USB gadget.
 	adbOK := true
@@ -79,7 +92,7 @@ func main() {
 		adbOK = false
 	}
 
-	g := hid.Gadget{Root: *gadgetDir}
+	g := hid.Gadget{Root: *gadgetDir, NoMTP: *noMTP}
 	kbd, mouse, err := g.Ensure()
 	if err != nil {
 		log.Fatalf("USB gadget: %v", err)
@@ -203,8 +216,8 @@ func keepGadget(ctx context.Context, g hid.Gadget) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			if !g.Linked() {
-				log.Printf("KVM USB functions were unlinked; re-adding")
+			if !g.Ready() {
+				log.Printf("Android changed the USB functions; re-adding ours")
 				if _, _, err := g.Ensure(); err != nil {
 					log.Printf("USB gadget: %v", err)
 				}

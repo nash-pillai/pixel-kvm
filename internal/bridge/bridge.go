@@ -82,9 +82,10 @@ func installIfNeeded(ctx context.Context, apk, stateDir string) error {
 }
 
 func androidStart(ctx context.Context, key string) error {
+	// Only exists on Android 13+; older versions reject it, and don't need it.
+	_ = exec.CommandContext(ctx, "pm", "grant", Package, "android.permission.POST_NOTIFICATIONS").Run()
 	cmds := [][]string{
 		{"pm", "grant", Package, "android.permission.CAMERA"},
-		{"pm", "grant", Package, "android.permission.POST_NOTIFICATIONS"},
 		{"cmd", "deviceidle", "whitelist", "+" + Package},
 		{"am", "start-foreground-service", "-n", Package + "/.BridgeService", "--es", "key", key},
 	}

@@ -20,6 +20,7 @@ import android.hardware.camera2.params.StreamConfigurationMap;
 import android.media.Image;
 import android.media.ImageReader;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
@@ -27,6 +28,7 @@ import android.os.PowerManager;
 import android.util.Log;
 import android.util.Range;
 import android.util.Size;
+import android.util.SizeF;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -75,10 +77,11 @@ public class BridgeService extends Service {
     private HandlerThread camThread;
     private Handler cam;
     private CameraManager manager;
-    private String cameraId;
-    private CameraCharacteristics chars;
-    private List<Size> sizes = new ArrayList<>();
-    private final Set<Size> jpegSizes = new HashSet<>(); // sizes the camera encodes itself
+    private Lens wide; // the main back camera
+    // Set only on phones without CONTROL_ZOOM_RATIO (Android 10 and older) that expose
+    // the ultrawide as its own camera; zooming below 1x then switches to it.
+    private Lens ultrawide;
+    private Lens open; // the lens "device" belongs to; camera thread only
     private CameraDevice device;
     private CameraCaptureSession session;
     private ImageReader reader;
@@ -117,7 +120,8 @@ public class BridgeService extends Service {
                 .setSmallIcon(android.R.drawable.ic_menu_camera)
                 .setOngoing(true)
                 .build();
-        startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA);
+        if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA);
+        else startForeground(1, n);
 
         wakeLock = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "pixelkvm:camera");
         camThread = new HandlerThread("camera");
@@ -154,18 +158,16 @@ public class BridgeService extends Service {
 
     // ---------------------------------------------------------------- camera
 
-    private void pickCamera() {
-        try {
-            for (String id : manager.getCameraIdList()) {
-                CameraCharacteristics c = manager.getCameraCharacteristics(id);
-                Integer facing = c.get(CameraCharacteristics.LENS_FACING);
-                if (facing != null && facing == CameraCharacteristics.LENS_FACING_BACK) {
-                    cameraId = id;
-                    chars = c;
-                    break;
-                }
-            }
-            if (cameraId == null) return;
+    private static class Lens {
+        final String id;
+        final CameraCharacteristics chars;
+        final List<Size> sizes = new ArrayList<>();
+        final Set<Size> jpegSizes = new HashSet<>(); // sizes the camera encodes itself
+        float base = 1f; // zoom value at which this lens is uncropped (crop-zoom phones only)
+
+        Lens(String id, CameraCharacteristics chars) {
+            this.id = id;
+            this.chars = chars;
             StreamConfigurationMap map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
             int minJpeg = Integer.MAX_VALUE;
             for (Size s : map.getOutputSizes(ImageFormat.JPEG)) {
@@ -178,9 +180,64 @@ public class BridgeService extends Service {
                 if (usable(s) && s.getWidth() * s.getHeight() < minJpeg) sizes.add(s);
             }
             sizes.sort((a, b) -> b.getWidth() * b.getHeight() - a.getWidth() * a.getHeight());
+        }
+
+        /** Focal length relative to the sensor width: smaller means a wider view. */
+        float relativeFocal() {
+            float[] f = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+            SizeF sensor = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+            return f == null || f.length == 0 || sensor == null ? 0 : f[0] / sensor.getWidth();
+        }
+
+        /** The camera's own zoom control, or null if zoom has to be done by cropping. */
+        Range<Float> zoomRatio() {
+            return Build.VERSION.SDK_INT >= 30 ? chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) : null;
+        }
+    }
+
+    private void pickCamera() {
+        try {
+            for (String id : manager.getCameraIdList()) {
+                CameraCharacteristics c = manager.getCameraCharacteristics(id);
+                Integer facing = c.get(CameraCharacteristics.LENS_FACING);
+                if (facing == null || facing != CameraCharacteristics.LENS_FACING_BACK) continue;
+                if (wide == null) {
+                    wide = new Lens(id, c);
+                    if (wide.zoomRatio() != null) return; // zooms across lenses by itself
+                    continue;
+                }
+                Lens l = new Lens(id, c);
+                float ratio = l.relativeFocal() / wide.relativeFocal();
+                if (ratio > 0 && ratio < 0.9f && (ultrawide == null || ratio < ultrawide.base)) {
+                    l.base = ratio;
+                    ultrawide = l;
+                }
+            }
         } catch (Exception e) {
             Log.e(TAG, "pickCamera", e);
         }
+    }
+
+    /** The lens for the current zoom, or null if the phone has no back camera. */
+    private synchronized Lens lens() {
+        return ultrawide != null && zoom < 1f ? ultrawide : wide;
+    }
+
+    /** Supported zoom values across all lenses. */
+    private Range<Float> zoomRange() {
+        if (wide == null) return new Range<>(1f, 1f);
+        Range<Float> r = wide.zoomRatio();
+        if (r != null) return r;
+        Float max = wide.chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
+        return new Range<>(ultrawide != null ? ultrawide.base : 1f, max == null ? 1f : Math.max(1f, max));
+    }
+
+    /** Centered sensor crop that magnifies by factor. */
+    private static Rect crop(CameraCharacteristics c, float factor) {
+        Rect a = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+        int w = (int) (a.width() / factor), h = (int) (a.height() / factor);
+        int x = (a.width() - w) / 2, y = (a.height() - h) / 2;
+        return new Rect(x, y, x + w, y + h);
     }
 
     private static boolean usable(Size s) {
@@ -201,10 +258,13 @@ public class BridgeService extends Service {
     }
 
     private void openCamera() {
-        if (device != null || cameraId == null) return;
+        Lens l = lens();
+        if (device != null || l == null) return;
         try {
-            wakeLock.acquire();
-            manager.openCamera(cameraId, new CameraDevice.StateCallback() {
+            if (!wakeLock.isHeld()) wakeLock.acquire();
+            open = l;
+            focusDistance = null; // focus distances don't carry over between lenses
+            manager.openCamera(l.id, new CameraDevice.StateCallback() {
                 @Override
                 public void onOpened(CameraDevice d) {
                     device = d;
@@ -214,13 +274,15 @@ public class BridgeService extends Service {
                 @Override
                 public void onDisconnected(CameraDevice d) {
                     Log.w(TAG, "camera disconnected");
-                    closeCamera();
+                    d.close();
+                    if (device == null || device == d) closeCamera();
                 }
 
                 @Override
                 public void onError(CameraDevice d, int error) {
                     Log.e(TAG, "camera error " + error);
-                    closeCamera();
+                    d.close();
+                    if (device == null || device == d) closeCamera();
                 }
             }, cam);
         } catch (Exception e) {
@@ -243,10 +305,15 @@ public class BridgeService extends Service {
     @SuppressWarnings("deprecation")
     private void startSession() {
         if (device == null) return;
+        if (lens() != open) { // the zoom changed while the camera was opening
+            closeCamera();
+            openCamera();
+            return;
+        }
         if (session != null) session.close();
         if (reader != null) reader.close();
         Size size = chooseSize();
-        boolean yuv = !jpegSizes.contains(size);
+        boolean yuv = !open.jpegSizes.contains(size);
         reader = ImageReader.newInstance(size.getWidth(), size.getHeight(),
                 yuv ? ImageFormat.YUV_420_888 : ImageFormat.JPEG, 3);
         reader.setOnImageAvailableListener(r -> {
@@ -334,15 +401,21 @@ public class BridgeService extends Service {
 
     /** Applies controls to the repeating request. Runs on the camera thread. */
     private void updateRequest() {
-        if (session == null || device == null) return;
+        if (device == null) return;
+        if (lens() != open) {
+            startSession(); // switches lenses
+            return;
+        }
+        if (session == null) return;
         try {
             CaptureRequest.Builder b = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
             b.addTarget(reader.getSurface());
             synchronized (this) {
                 b.set(CaptureRequest.JPEG_QUALITY, (byte) quality);
                 b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, chooseFpsRange(fps));
-                Range<Float> zr = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
-                if (zr != null) b.set(CaptureRequest.CONTROL_ZOOM_RATIO, zr.clamp(zoom));
+                float z = zoomRange().clamp(zoom);
+                if (open.zoomRatio() != null) b.set(CaptureRequest.CONTROL_ZOOM_RATIO, z);
+                else b.set(CaptureRequest.SCALER_CROP_REGION, crop(open.chars, z / open.base));
                 b.set(CaptureRequest.CONTROL_AE_LOCK, exposureLock);
                 if (focusLock && focusDistance != null) {
                     b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF);
@@ -365,6 +438,8 @@ public class BridgeService extends Service {
     }
 
     private synchronized Size chooseSize() {
+        Lens l = lens();
+        List<Size> sizes = l == null ? new ArrayList<>() : l.sizes;
         for (Size s : sizes) {
             if (s.getWidth() <= width && s.getHeight() <= height) return s;
         }
@@ -373,7 +448,7 @@ public class BridgeService extends Service {
 
     /** Lowest-ceiling AE range that still reaches the target fps (longer exposures, less noise). */
     private Range<Integer> chooseFpsRange(int target) {
-        Range<Integer>[] ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+        Range<Integer>[] ranges = open.chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
         Range<Integer> best = null;
         for (Range<Integer> r : ranges) {
             if (r.getUpper() < target) continue;
@@ -462,22 +537,21 @@ public class BridgeService extends Service {
 
     private synchronized String controlsJson() throws Exception {
         JSONObject o = new JSONObject();
-        Range<Float> zr0 = chars == null ? null : chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+        Range<Float> zr = zoomRange();
         Size s = chooseSize();
         o.put("width", s.getWidth());
         o.put("height", s.getHeight());
         o.put("fps", fps);
         o.put("quality", quality);
-        o.put("zoom", zr0 == null ? zoom : zr0.clamp(zoom));
-        Range<Float> zr = chars == null ? null : chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
-        o.put("maxZoom", zr == null ? 1 : zr.getUpper());
-        // Below 1x the logical back camera switches to the ultrawide lens.
-        o.put("minZoom", zr == null ? 1 : zr.getLower());
+        o.put("zoom", zr.clamp(zoom));
+        o.put("maxZoom", zr.getUpper());
+        // Below 1x is the ultrawide lens.
+        o.put("minZoom", zr.getLower());
         o.put("focusLock", focusLock);
         o.put("exposureLock", exposureLock);
         o.put("active", device != null);
         JSONArray arr = new JSONArray();
-        for (Size z : sizes) arr.put(z.getWidth() + "x" + z.getHeight());
+        if (lens() != null) for (Size z : lens().sizes) arr.put(z.getWidth() + "x" + z.getHeight());
         o.put("sizes", arr);
         return o.toString();
     }

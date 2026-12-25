@@ -13,13 +13,17 @@ import (
 // Gadget adds a boot keyboard, a relative mouse and a removable USB drive (for
 // the virtual drive, see package drive) to the USB gadget that Android already
 // manages (configfs g1), next to whatever functions the USB HAL configured
-// (adb, mtp, ...). It never removes Android's own functions, so adb
-// keeps working while the phone is a KVM.
+// (adb, mtp, ...). It leaves Android's own functions alone (except file
+// transfer, with NoMTP), so adb keeps working while the phone is a KVM.
 //
 // The config links use non-"functionN" names so the Pixel USB HAL, which only
 // unlinks "functionN" entries when it switches modes, leaves them alone.
 type Gadget struct {
 	Root string // e.g. /config/usb_gadget/g1
+	// NoMTP unlinks Android's file-transfer functions (MTP and PTP). Some
+	// vendor kernels (LG V35, 4.9) send a corrupt interface descriptor for them
+	// after a re-bind, which strict hosts may reject along with the keyboard.
+	NoMTP bool
 }
 
 const (
@@ -56,6 +60,29 @@ func (g Gadget) Linked() bool {
 	return true
 }
 
+// Ready reports whether the active config is the way Ensure leaves it.
+func (g Gadget) Ready() bool { return g.Linked() && len(g.unwanted()) == 0 }
+
+// unwanted returns the config links of file-transfer functions to remove.
+func (g Gadget) unwanted() []string {
+	if !g.NoMTP {
+		return nil
+	}
+	var out []string
+	entries, _ := os.ReadDir(g.config())
+	for _, e := range entries {
+		p := filepath.Join(g.config(), e.Name())
+		target, err := os.Readlink(p)
+		if err != nil {
+			continue
+		}
+		if fn := filepath.Base(target); strings.HasPrefix(fn, "mtp.") || strings.HasPrefix(fn, "ptp.") {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // Ensure creates the HID functions if needed and links them into the active
 // config, re-binding the UDC when anything changed (which re-enumerates the
 // phone on the host for ~1s). It returns the keyboard and mouse device paths.
@@ -73,7 +100,7 @@ func (g Gadget) Ensure() (kbdDev, mouseDev string, err error) {
 		return "", "", err
 	}
 	_, diskLUN := g.StorageLUNs()
-	if !g.Linked() || !exists(diskLUN) {
+	if !g.Ready() || !exists(diskLUN) {
 		if err := g.relink(); err != nil {
 			return "", "", err
 		}
@@ -194,6 +221,11 @@ func (g Gadget) relink() error {
 	return g.withUnbound(func() error {
 		for _, p := range links {
 			_ = os.Remove(filepath.Join(g.config(), p[1]))
+		}
+		for _, p := range g.unwanted() {
+			if err := os.Remove(p); err != nil {
+				log.Printf("[usb] unlink %s: %v", filepath.Base(p), err)
+			}
 		}
 		// Never let the drive stop the keyboard and mouse from being linked.
 		if err := g.createDiskLUN(); err != nil {

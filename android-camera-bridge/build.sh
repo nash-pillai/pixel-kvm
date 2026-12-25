@@ -14,9 +14,9 @@ KS=.keystore
   -alias bridge -keyalg RSA -keysize 2048 -validity 36500 -dname CN=pixel-kvm >/dev/null 2>&1
 
 "$BUILD_TOOLS/aapt2" link -o "$OUT/base.apk" -I "$ANDROID_JAR" --manifest AndroidManifest.xml \
-  --min-sdk-version 29 --target-sdk-version 35 --version-code "$VERSION_CODE" --version-name 1.0
+  --min-sdk-version 28 --target-sdk-version 35 --version-code "$VERSION_CODE" --version-name 1.0
 javac -Xlint:-options -source 17 -target 17 -classpath "$ANDROID_JAR" -d "$OUT/classes" $(find src -name '*.java')
-"$BUILD_TOOLS/d8" --release --min-api 29 --lib "$ANDROID_JAR" --output "$OUT/dex" $(find "$OUT/classes" -name '*.class')
+"$BUILD_TOOLS/d8" --release --min-api 28 --lib "$ANDROID_JAR" --output "$OUT/dex" $(find "$OUT/classes" -name '*.class')
 cp "$OUT/base.apk" "$OUT/unsigned.apk"
 (cd "$OUT/dex" && zip -q ../unsigned.apk classes.dex)
 "$BUILD_TOOLS/zipalign" -f 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"

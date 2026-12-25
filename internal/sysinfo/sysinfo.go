@@ -76,14 +76,25 @@ func (s *Sampler) battery() *Battery {
 		return nil
 	}
 	b := &Battery{Percent: pct, Status: readStr(dir + "/status")}
+	_, qualcomm := readInt(dir + "/" + chargeSwitch)
 	if t, ok := readInt(dir + "/temp"); ok {
 		b.TempC = float64(t) / 10
 	}
 	if c, ok := readInt(dir + "/current_now"); ok {
 		b.CurrentMA = c / 1000
+		if qualcomm {
+			// Qualcomm reports discharging as positive, and a few mA of
+			// noise while charging is paused.
+			b.CurrentMA = -b.CurrentMA
+			if b.CurrentMA > -10 && b.CurrentMA < 10 {
+				b.CurrentMA = 0
+			}
+		}
 	}
 	if lim, ok := readInt(s.path("/sys/devices/platform/google,charger/charge_stop_level")); ok && lim > 0 && lim < 100 {
 		b.Limit = lim
+	} else if qualcomm {
+		b.Limit = chargeStop
 	}
 	full, ok1 := readInt(dir + "/charge_full")
 	design, ok2 := readInt(dir + "/charge_full_design")

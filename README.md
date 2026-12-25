@@ -1,6 +1,7 @@
 # Pixel KVM
 
-Turn a rooted Android phone (tested on a Pixel 6a, Android 17, Magisk 31) into an
+Turn a rooted Android phone (tested on a Pixel 6a with Android 17
+and an LG V35 with Android 9, both with Magisk 31) into an
 IP-KVM: plug its USB-C port into a computer, point the rear camera at that
 computer's screen, and control it from a browser anywhere on your tailnet. It
 works in BIOS/UEFI as well as in the OS.
@@ -138,9 +139,18 @@ login link, set `TS_AUTHKEY` in the daemon's environment.
 
 ## Notes
 
-- The module limits charging to 80% (it resumes below 75%) through the Pixel
-  charger's `charge_stop_level`/`charge_start_level`, because the phone stays
-  plugged in all the time. Uninstalling the module restores the default.
+- Charging is limited to 80% (it resumes at 75%), because the phone stays
+  plugged in all the time. On Pixels the module sets the charger's
+  `charge_stop_level`/`charge_start_level`; on Qualcomm phones the daemon flips
+  `battery_charging_enabled`. A battery that is already above 80% isn't drained;
+  the limit takes effect once it has dropped. Uninstalling the module restores
+  the default.
+- **LG V35 (Android 9, kernel 4.9):** put `--no-mtp` in
+  `/data/adb/pixel-kvm/args`. Its kernel sends a corrupt USB descriptor for
+  Android's file-transfer function after the gadget re-binds, so the daemon
+  removes that function. Android 10 and older have no zoom-ratio control, so
+  there the camera app zooms by cropping and switches to the ultrawide camera
+  below 1×.
 - The daemon holds a wakelock so the KVM stays reachable with the screen off.
   Expect the phone to drain its battery if the target's USB port can't supply
   enough power.
