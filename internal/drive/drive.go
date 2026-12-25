@@ -5,7 +5,7 @@
 // The mass-storage function has two read-only LUNs, an empty CD-ROM drive and
 // an empty removable disk, so the mode can change without a USB re-bind.
 // Writing a path to a LUN's "file" attribute in configfs inserts the medium,
-// writing "" ejects it.
+// writing a newline ejects it.
 package drive
 
 import (
@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -206,21 +207,64 @@ func (d *Drive) Eject() error {
 
 func (d *Drive) eject() error {
 	for _, m := range []Mode{CDROM, Disk} {
-		if d.attr(m, "file") == "" {
-			continue
-		}
-		if err := d.setAttr(m, "file", ""); err == nil {
+		if d.clear(m) == nil {
 			continue
 		}
 		// The host locked the medium (PREVENT ALLOW MEDIUM REMOVAL); force it.
-		if err := d.setAttr(m, "forced_eject", "1"); err != nil {
-			return err
+		if _, err := os.Stat(filepath.Join(d.LUNs[m], "forced_eject")); err == nil {
+			if err := d.setAttr(m, "forced_eject", "1"); err != nil {
+				return err
+			}
+		} else {
+			// Kernels before 6.2: SIGUSR1 makes the driver drop the lock.
+			signalStorageThread()
 		}
-		if d.attr(m, "file") != "" {
-			return errors.New("the target is still holding the drive")
+		var err error
+		for i := 0; i < 10; i++ {
+			if err = d.clear(m); err == nil {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if err != nil {
+			return fmt.Errorf("the target is still holding the drive: %w", err)
 		}
 	}
 	return nil
+}
+
+// clear empties a LUN. It writes a newline because older kernels
+// (seen on 4.9) ignore zero-length configfs writes: they succeed without
+// ejecting anything.
+func (d *Drive) clear(m Mode) error {
+	if d.attr(m, "file") == "" {
+		return nil
+	}
+	if err := d.setAttr(m, "file", "\n"); err != nil {
+		return err
+	}
+	if d.attr(m, "file") != "" {
+		return errors.New("medium still inserted")
+	}
+	return nil
+}
+
+// signalStorageThread sends SIGUSR1 to the mass-storage kernel threads.
+func signalStorageThread() {
+	comms, _ := filepath.Glob("/proc/[0-9]*/comm")
+	for _, c := range comms {
+		dir := filepath.Dir(c)
+		// Kernel threads have an empty cmdline.
+		if b, _ := os.ReadFile(c); strings.TrimSpace(string(b)) != "file-storage" {
+			continue
+		}
+		if b, err := os.ReadFile(filepath.Join(dir, "cmdline")); err != nil || len(b) > 0 {
+			continue
+		}
+		if pid, err := strconv.Atoi(filepath.Base(dir)); err == nil {
+			_ = syscall.Kill(pid, syscall.SIGUSR1)
+		}
+	}
 }
 
 func (d *Drive) Delete(name string) error {
