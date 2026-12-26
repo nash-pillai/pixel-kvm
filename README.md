@@ -151,6 +151,11 @@ login link, set `TS_AUTHKEY` in the daemon's environment.
   removes that function. Android 10 and older have no zoom-ratio control, so
   there the camera app zooms by cropping and switches to the ultrawide camera
   below 1×.
+- **Exit node:** put `--exit-node` in `/data/adb/pixel-kvm/args` to offer the
+  phone as a Tailscale exit node, then approve it in the admin console (Machines
+  → pixel-kvm → Edit route settings). Traffic is forwarded in userspace, so
+  expect it to be slower than a regular exit node. DNS uses the tailnet's global
+  nameservers, or 1.1.1.1 if there are none.
 - The daemon holds a wakelock so the KVM stays reachable with the screen off.
   Expect the phone to drain its battery if the target's USB port can't supply
   enough power.

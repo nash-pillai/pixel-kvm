@@ -44,6 +44,7 @@ func main() {
 		bridgeURL = flag.String("bridge-url", "http://127.0.0.1:18080", "Camera bridge app address")
 		bridgeAPK = flag.String("bridge-apk", "", "Camera bridge APK to install/update automatically (the module passes its copy)")
 		adbPort   = flag.Int("adb-port", 5555, "Expose adb on this tailnet port (0 disables); same access rules as the web UI")
+		exitNode  = flag.Bool("exit-node", false, "Offer this phone as a Tailscale exit node (approve it in the admin console)")
 		idle      = flag.Duration("idle-release", 30*time.Second, "Release held keys after this long without input")
 	)
 	flag.Parse()
@@ -57,6 +58,10 @@ func main() {
 		return
 	}
 
+	if *exitNode && needPrivateEtc() {
+		log.Printf("[exit-node] %v; DNS won't work for devices using this exit node", enterPrivateEtc(*stateDir))
+	}
+
 	// Go's Linux build doesn't look where Android keeps CA certs (Android 14+
 	// moved them to the conscrypt APEX); without them the Let's Encrypt cert for
 	// :443 can't be fetched.
@@ -68,7 +73,8 @@ func main() {
 		os.Setenv("SSL_CERT_DIR", dirs)
 	}
 	// Android has no /etc/resolv.conf; give Go's resolver a real DNS server.
-	if _, err := os.Stat("/etc/resolv.conf"); err != nil {
+	// (With --exit-node there is one, but it's for Tailscale's DNS proxy.)
+	if _, err := os.Stat(resolvConf); err != nil || os.Getenv(privateEtcEnv) != "" {
 		net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			var d net.Dialer
 			return d.DialContext(ctx, network, "1.1.1.1:53")
@@ -122,6 +128,12 @@ func main() {
 	if err := ts.Start(); err != nil {
 		log.Fatalf("tailscale: %v", err)
 	}
+	if *exitNode {
+		if err := forwardInternet(ts); err != nil {
+			log.Printf("[exit-node] %v; not offering an exit node", err)
+			*exitNode = false
+		}
+	}
 	lc, err := ts.LocalClient()
 	if err != nil {
 		log.Fatalf("tailscale: %v", err)
@@ -134,6 +146,10 @@ func main() {
 	ips := st.TailscaleIPs
 	fqdn := strings.TrimSuffix(st.Self.DNSName, ".")
 	log.Printf("tailscale up: http://%s/ (%v)", fqdn, ips)
+
+	if err := setExitNode(ctx, lc, *exitNode); err != nil {
+		log.Printf("[exit-node] %v", err)
+	}
 
 	allowed := splitList(*allow)
 	authz := authorizer(lc, allowed)
